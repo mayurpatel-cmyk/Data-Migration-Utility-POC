@@ -465,18 +465,19 @@ get fileMigrationNotes(): string[] {
   recentQueries: string[] = [];
   // --- MONACO EDITOR CONFIGURATION ---
   editorOptions = {
-    theme: 'vs', // Use 'vs-dark' if you want a dark code editor!
-    language: 'sql', // Highlights SELECT, WHERE, AND, OR automatically
-    minimap: { enabled: false }, // Hides the code minimap on the right
-    scrollBeyondLastLine: false,
-    wordWrap: 'on',
-    lineNumbers: 'off',
-    renderLineHighlight: 'none',
-    fontSize: 13,
-    padding: { top: 10, bottom: 10 },
-    suggestOnTriggerCharacters: true,
-    automaticLayout: true // re-fits the editor when its container is resized/expanded
-  };
+  theme: 'vs',
+  language: 'sql',
+  minimap: { enabled: false },
+  scrollBeyondLastLine: false,
+  wordWrap: 'on',
+  lineNumbers: 'off',
+  renderLineHighlight: 'none',
+  fontSize: 13,
+  padding: { top: 10, bottom: 10 },
+  suggestOnTriggerCharacters: true,
+  automaticLayout: true,
+  fixedOverflowWidgets: true // hover / marker / suggest widgets render outside the overflow:hidden wrapper
+};;
 
   // --- EXPANDABLE QUERY EDITOR ---
   isQueryEditorExpanded = false;
@@ -809,6 +810,10 @@ private showSchemaLoader(): void {
   private normalizeSql(query: string): string {
     return (query || '').replace(/\s+/g, ' ').trim();
   }
+
+  private maskQuotedStrings(query: string): string {
+  return query.replace(/"(?:[^"\\]|\\.)*"/g, (m) => 'Q'.repeat(m.length));
+}
 
   private getTopLevelFromObject(sql: string): string | null {
     let depth = 0;
@@ -2604,123 +2609,67 @@ onReviewPanelDrag(event: MouseEvent): void {
   }
 
   validateQuery(): boolean {
-    this.queryError = null;
+  this.queryError = null;
 
-    if (this.monacoEditorInstance) {
-      monaco.editor.setModelMarkers(this.monacoEditorInstance.getModel(), 'sql-validation', []);
-    }
+  const model = this.monacoEditorInstance?.getModel();
+  if (model) {
+    monaco.editor.setModelMarkers(model, 'sql-validation', []);
+  }
 
-    if (!this.customQuery) return true;
+  if (!this.customQuery) return true;
 
-    const queryLower = this.customQuery.trim().toLowerCase();
-    const crm = this.sourceCrmId.toLowerCase();
+  const queryLower = this.customQuery.trim().toLowerCase();
+  const crm = this.sourceCrmId.toLowerCase();
 
+  const applySquiggle = (errorMsg: string, offendingText: string, offset?: number): boolean => {
+    this.queryError = errorMsg;
 
-    const applySquiggle = (errorMsg: string, offendingText: string): boolean => {
-      this.queryError = errorMsg;
+    const editorModel = this.monacoEditorInstance?.getModel();
+    if (!editorModel) return false;
 
-      if (this.monacoEditorInstance && offendingText) {
-        const model = this.monacoEditorInstance.getModel();
-        const fullText = model.getValue().toLowerCase();
+    const fullText: string = editorModel.getValue();
+    const idx =
+      offset !== undefined
+        ? offset
+        : offendingText
+          ? fullText.toLowerCase().indexOf(offendingText.toLowerCase())
+          : -1;
 
-        const startIndex = fullText.indexOf(offendingText.toLowerCase());
+    const start = idx >= 0 ? idx : 0;
+    const length = idx >= 0 && offendingText ? offendingText.length : fullText.length;
+    const startPos = editorModel.getPositionAt(start);
+    const endPos = editorModel.getPositionAt(start + length);
 
-        if (startIndex !== -1) {
-          const startPos = model.getPositionAt(startIndex);
-          const endPos = model.getPositionAt(startIndex + offendingText.length);
-
-          monaco.editor.setModelMarkers(model, 'sql-validation', [
-            {
-              startLineNumber: startPos.lineNumber,
-              startColumn: startPos.column,
-              endLineNumber: endPos.lineNumber,
-              endColumn: endPos.column,
-              message: errorMsg,
-              severity: monaco.MarkerSeverity.Error
-            }
-          ]);
-        }
+    monaco.editor.setModelMarkers(editorModel, 'sql-validation', [
+      {
+        startLineNumber: startPos.lineNumber,
+        startColumn: startPos.column,
+        endLineNumber: endPos.lineNumber,
+        endColumn: endPos.column,
+        message: errorMsg,
+        severity: monaco.MarkerSeverity.Error
       }
-      return false;
-    };
+    ]);
+    return false;
+  };
 
-    // ==========================================
-    // ZENDESK STRICT TOKEN VALIDATION
-    // ==========================================
-    if (crm === 'zendesk') {
-      const isStandard = this.isStandardZendeskObject(this.selectedSourceObject);
+  // ==========================================
+  // ZENDESK
+  // ==========================================
+  if (crm === 'zendesk') {
+    const isStandard = this.isStandardZendeskObject(this.selectedSourceObject);
 
-      if (!isStandard) {
-        // --- CUSTOM OBJECT VALIDATION ---
-        const cleanJsonText = this.customQuery.replace(/\/\*[\s\S]*?\*\//g, '').trim();
-
-        if (cleanJsonText === '') return true;
-
-        // 2. Must be JSON
-        if (!cleanJsonText.startsWith('{')) {
-          return applySquiggle('Zendesk Custom Objects require a valid JSON filter block.', this.customQuery.trim().split(' ')[0] || ' ');
-        }
-        // 3. Must be VALID JSON syntax
-        try {
-          JSON.parse(cleanJsonText);
-        } catch (e) {
-          return applySquiggle('Invalid JSON Syntax. Please check your brackets, keys, and trailing commas.', '{');
-        }
-        return true;
-      }
-
-      // --- STANDARD OBJECT VALIDATION (Text Search) ---
-      if (queryLower.startsWith('select ') || queryLower.includes(' from ')) {
-        return applySquiggle("Zendesk doesn't support SQL. Format: type:ticket status<solved", 'select');
-      } else if (queryLower.includes(',')) {
-        return applySquiggle('Do not use commas. Format: status:open tags:urgent', ',');
-      } else if (queryLower.includes(' = ')) {
-        return applySquiggle('Use colons for exact matches. Format: status:open', '=');
-      }
-
-      const tokens = queryLower.split(/\s+/);
-      const zendeskSystemFields = [
-        'type',
-        'tags',
-        'status',
-        'priority',
-        'group_id',
-        'assignee_id',
-        'requester_id',
-        'submitter_id',
-        'organization_id',
-        'created',
-        'updated',
-        'order_by',
-        'sort'
-      ];
-
-      for (const token of tokens) {
-        const match = token.match(/^(-)?([a-zA-Z0-9_]+)[:<>](.*)$/);
-        if (match) {
-          const fieldName = match[2];
-          if (!zendeskSystemFields.includes(fieldName)) {
-            const schemaField = this.sourceFields.find((f) => f.name.toLowerCase() === fieldName);
-            if (!schemaField) {
-              return applySquiggle(`Invalid Zendesk Field: '${fieldName}' does not exist.`, fieldName);
-            }
-          }
-        } else if (token.length > 0 && !token.includes('*') && !token.includes('-')) {
-          return applySquiggle(`Invalid Syntax: '${token}' is not formatted correctly.`, token);
-        }
-      }
-    }
-
-    // ==========================================
-    // HUBSPOT JSON VALIDATION
-    // ==========================================
-    else if (crm === 'hubspot') {
+    if (!isStandard) {
+      // --- CUSTOM OBJECT VALIDATION ---
       const cleanJsonText = this.customQuery.replace(/\/\*[\s\S]*?\*\//g, '').trim();
 
-      if (cleanJsonText === '') return true; // Blank is fine (fetches all)
+      if (cleanJsonText === '') return true;
 
       if (!cleanJsonText.startsWith('{')) {
-        return applySquiggle('HubSpot filters require a valid JSON block.', this.customQuery.trim().split(' ')[0] || ' ');
+        return applySquiggle(
+          'Zendesk Custom Objects require a valid JSON filter block.',
+          this.customQuery.trim().split(' ')[0] || ' '
+        );
       }
       try {
         JSON.parse(cleanJsonText);
@@ -2730,98 +2679,195 @@ onReviewPanelDrag(event: MouseEvent): void {
       return true;
     }
 
-    // ==========================================
-    //  SALESFORCE & ZOHO SQL VALIDATION
-    // ==========================================
-    else if (crm === 'salesforce' || crm === 'zoho') {
-      // Multi-line pasted queries ("SELECT\n Id,\n Name\nFROM Account") must validate like single-line ones.
-      const sqlLower = this.normalizeSql(this.customQuery).toLowerCase();
+    // --- STANDARD OBJECT VALIDATION (Text Search) ---
+    const raw = this.customQuery;
+    const masked = this.maskQuotedStrings(raw);
 
-      if (this.customQuery.replace(/'(?:[^'\\]|\\.)*'/g, "''").includes('"')) {
-        return applySquiggle('Salesforce strictly requires single quotes (\') for text values. Do not use double quotes (").', '"');
-      }
+    if (masked.includes('"')) {
+      return applySquiggle('Unterminated quote. Close the phrase with a matching ".', '"', masked.indexOf('"'));
+    }
 
-      if (!this.allowOrderBy && /\border by\b/.test(sqlLower)) {
-        return applySquiggle('Do not use ORDER BY.', 'order by');
-      } else if (sqlLower.endsWith(';')) {
-        return applySquiggle('Do not end your query with a semicolon (;).', ';');
-      }
+    const sqlMatch = /^\s*select\b|\sfrom\s/i.exec(masked);
+    if (sqlMatch) {
+      const word = sqlMatch[0].trim();
+      return applySquiggle(
+        "Zendesk doesn't support SQL. Format: type:ticket status<solved",
+        word,
+        sqlMatch.index + sqlMatch[0].indexOf(word)
+      );
+    }
 
-      const hasSelect = sqlLower.startsWith('select ');
-      const hasWhere = sqlLower.includes(' where ');
-      let conditionPart = '';
+    const commaIdx = masked.indexOf(',');
+    if (commaIdx !== -1) {
+      return applySquiggle('Do not use commas. Format: status:open tags:urgent', ',', commaIdx);
+    }
 
-      if (hasSelect) {
-        if (hasWhere) {
-          conditionPart = sqlLower.split(' where ')[1];
-        }
-      } else {
-        conditionPart = sqlLower;
-      }
+    const eqMatch = /\s(=)\s/.exec(masked);
+    if (eqMatch) {
+      return applySquiggle('Use colons for exact matches. Format: status:open', '=', eqMatch.index + 1);
+    }
 
-      if (conditionPart.trim() !== '') {
-        const hasOperator =
-          /(=|<|>)/.test(conditionPart) ||
-          /\b(like|in|includes|excludes|between|starts\s+with|ends\s+with|contains)\b/.test(conditionPart) ||
-          /\bis\s+(not\s+)?null\b/.test(conditionPart) ||
-          conditionPart.includes(' is ');
+    const zendeskSystemFields = [
+      'type',
+      'tags',
+      'status',
+      'priority',
+      'group_id',
+      'assignee_id',
+      'requester_id',
+      'submitter_id',
+      'organization_id',
+      'created',
+      'updated',
+      'order_by',
+      'sort'
+    ];
 
-        if (!hasOperator) {
+    const tokenRegex = /\S+/g;
+    let tokenMatch: RegExpExecArray | null;
+
+    while ((tokenMatch = tokenRegex.exec(masked)) !== null) {
+      const token = tokenMatch[0];
+      const start = tokenMatch.index;
+
+      // bare quoted phrase, optionally negated: "foo bar" / -"foo bar"
+      if (raw[start] === '"' || (raw[start] === '-' && raw[start + 1] === '"')) continue;
+
+      const fieldMatch = token.match(/^(-)?([a-zA-Z0-9_]+)[:<>]/);
+      if (fieldMatch) {
+        const fieldName = fieldMatch[2].toLowerCase();
+        if (
+          !zendeskSystemFields.includes(fieldName) &&
+          !this.sourceFields.some((f) => f.name.toLowerCase() === fieldName)
+        ) {
           return applySquiggle(
-            'Invalid Syntax: Missing SQL operators (e.g., =, <, >, LIKE, IN, BETWEEN).',
-            conditionPart.trim().split(' ')[0]
+            `Invalid Zendesk Field: '${fieldMatch[2]}' does not exist.`,
+            fieldMatch[2],
+            start + (fieldMatch[1] ? 1 : 0)
           );
         }
+      } else if (!token.includes('*') && !token.includes('-')) {
+        return applySquiggle(
+          `Invalid Syntax: '${raw.substr(start, token.length)}' is not formatted correctly.`,
+          token,
+          start
+        );
       }
+    }
+  }
 
-      if (hasSelect) {
-        const objPart = this.getTopLevelFromObject(sqlLower);
-        if (objPart && objPart.toLowerCase() !== this.selectedSourceObject.toLowerCase()) {
-          return applySquiggle(
-            `Object Mismatch: You selected '${this.selectedSourceObject}', but your query says FROM '${objPart}'.`,
-            objPart
-          );
-        }
+  // ==========================================
+  // HUBSPOT JSON VALIDATION
+  // ==========================================
+  else if (crm === 'hubspot') {
+    const cleanJsonText = this.customQuery.replace(/\/\*[\s\S]*?\*\//g, '').trim();
+
+    if (cleanJsonText === '') return true;
+
+    if (!cleanJsonText.startsWith('{')) {
+      return applySquiggle('HubSpot filters require a valid JSON block.', this.customQuery.trim().split(' ')[0] || ' ');
+    }
+    try {
+      JSON.parse(cleanJsonText);
+    } catch (e) {
+      return applySquiggle('Invalid JSON Syntax. Please check your brackets, keys, and trailing commas.', '{');
+    }
+    return true;
+  }
+
+  // ==========================================
+  // SALESFORCE & ZOHO SQL VALIDATION
+  // ==========================================
+  else if (crm === 'salesforce' || crm === 'zoho') {
+    const sqlLower = this.normalizeSql(this.customQuery).toLowerCase();
+
+    if (this.customQuery.replace(/'(?:[^'\\]|\\.)*'/g, "''").includes('"')) {
+      return applySquiggle('Salesforce strictly requires single quotes (\') for text values. Do not use double quotes (").', '"');
+    }
+
+    if (!this.allowOrderBy && /\border by\b/.test(sqlLower)) {
+      return applySquiggle('Do not use ORDER BY.', 'order by');
+    } else if (sqlLower.endsWith(';')) {
+      return applySquiggle('Do not end your query with a semicolon (;).', ';');
+    }
+
+    const hasSelect = sqlLower.startsWith('select ');
+    const hasWhere = sqlLower.includes(' where ');
+    let conditionPart = '';
+
+    if (hasSelect) {
+      if (hasWhere) {
+        conditionPart = sqlLower.split(' where ')[1];
       }
+    } else {
+      conditionPart = sqlLower;
+    }
 
-      const sqlRegex = /\b([a-zA-Z0-9_]+(?:\.[a-zA-Z0-9_]+)*)(?:\s*(?:<>|!=|<=|>=|=|<|>)|\s+(?:like|is(?:\s+not)?))\s*('(?:[^'\\]|\\.)*'|[^\s()',]+)/gi;
-      const reservedWords = new Set(['select', 'from', 'where', 'and', 'or', 'null', 'is', 'like', 'not']);
-      const numericTypes = new Set(['number', 'currency', 'double', 'int', 'integer', 'percent', 'long', 'bigint', 'decimal', 'float']);
+    if (conditionPart.trim() !== '') {
+      const hasOperator =
+        /(=|<|>)/.test(conditionPart) ||
+        /\b(like|in|includes|excludes|between|starts\s+with|ends\s+with|contains)\b/.test(conditionPart) ||
+        /\bis\s+(not\s+)?null\b/.test(conditionPart) ||
+        conditionPart.includes(' is ');
 
-      // Skip until describe metadata has loaded, otherwise every field would be flagged invalid.
-      if (this.allSourceFields.length > 0) {
-        let match: RegExpExecArray | null;
-
-        while ((match = sqlRegex.exec(this.customQuery)) !== null) {
-          const rawPath = match[1];
-          if (reservedWords.has(rawPath.toLowerCase())) continue;
-
-          if (rawPath.includes('.')) continue;
-
-          const schemaField = this.allSourceFields.find((f) => f.name.toLowerCase() === rawPath.toLowerCase());
-
-          if (!schemaField) {
-            return applySquiggle(`Invalid Field: '${rawPath}' does not exist on ${this.selectedSourceObject}.`, rawPath);
-          }
-
-          const val = match[2].replace(/^'|'$/g, '').trim();
-          const type = schemaField.type?.toLowerCase() || 'string';
-
-          if (val.includes('*') || val.includes('%') || val.toLowerCase() === 'null') continue;
-
-          if (numericTypes.has(type) && isNaN(Number(val))) {
-            return applySquiggle(`Type Mismatch: '${rawPath}' is a Number, but you entered text ('${val}').`, match[2]);
-          }
-
-          if (type === 'boolean' && !['true', 'false', '1', '0'].includes(val.toLowerCase())) {
-            return applySquiggle(`Type Mismatch: '${rawPath}' is a Boolean. You entered '${val}'.`, match[2]);
-          }
-        }
+      if (!hasOperator) {
+        return applySquiggle(
+          'Invalid Syntax: Missing SQL operators (e.g., =, <, >, LIKE, IN, BETWEEN).',
+          conditionPart.trim().split(' ')[0]
+        );
       }
     }
 
-    return this.queryError === null;
+    if (hasSelect) {
+      const objPart = this.getTopLevelFromObject(sqlLower);
+      if (objPart && objPart.toLowerCase() !== this.selectedSourceObject.toLowerCase()) {
+        return applySquiggle(
+          `Object Mismatch: You selected '${this.selectedSourceObject}', but your query says FROM '${objPart}'.`,
+          objPart
+        );
+      }
+    }
+
+    const sqlRegex =
+      /\b([a-zA-Z0-9_]+(?:\.[a-zA-Z0-9_]+)*)(?:\s*(?:<>|!=|<=|>=|=|<|>)|\s+(?:like|is(?:\s+not)?))\s*('(?:[^'\\]|\\.)*'|[^\s()',]+)/gi;
+    const reservedWords = new Set(['select', 'from', 'where', 'and', 'or', 'null', 'is', 'like', 'not']);
+    const numericTypes = new Set([
+      'number', 'currency', 'double', 'int', 'integer', 'percent', 'long', 'bigint', 'decimal', 'float'
+    ]);
+
+    // Skip until describe metadata has loaded, otherwise every field would be flagged invalid.
+    if (this.allSourceFields.length > 0) {
+      let match: RegExpExecArray | null;
+
+      while ((match = sqlRegex.exec(this.customQuery)) !== null) {
+        const rawPath = match[1];
+        if (reservedWords.has(rawPath.toLowerCase())) continue;
+        if (rawPath.includes('.')) continue;
+
+        const schemaField = this.allSourceFields.find((f) => f.name.toLowerCase() === rawPath.toLowerCase());
+
+        if (!schemaField) {
+          return applySquiggle(`Invalid Field: '${rawPath}' does not exist on ${this.selectedSourceObject}.`, rawPath);
+        }
+
+        const val = match[2].replace(/^'|'$/g, '').trim();
+        const type = schemaField.type?.toLowerCase() || 'string';
+
+        if (val.includes('*') || val.includes('%') || val.toLowerCase() === 'null') continue;
+
+        if (numericTypes.has(type) && isNaN(Number(val))) {
+          return applySquiggle(`Type Mismatch: '${rawPath}' is a Number, but you entered text ('${val}').`, match[2]);
+        }
+
+        if (type === 'boolean' && !['true', 'false', '1', '0'].includes(val.toLowerCase())) {
+          return applySquiggle(`Type Mismatch: '${rawPath}' is a Boolean. You entered '${val}'.`, match[2]);
+        }
+      }
+    }
   }
+
+  return this.queryError === null;
+}
 
   loadHistoricalQuery(query: string) {
     this.customQuery = query;

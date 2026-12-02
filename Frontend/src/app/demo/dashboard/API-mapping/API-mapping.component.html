@@ -491,23 +491,6 @@
     cursor: pointer;
   }
 
-  /* Recovery panel: when minimized, dock to the bottom-right corner instead of floating mid-screen */
-  .floating-review-panel.recovery-panel.minimized {
-    top: auto !important;
-    left: auto !important;
-    bottom: 24px;
-    right: 24px;
-  }
-
-  /* Shown when the recovery panel is closed but the run still has failed / resumable records */
-  .recovery-reopen-chip {
-    position: fixed;
-    bottom: 24px;
-    right: 24px;
-    z-index: 1100;
-    border-radius: 999px;
-  }
-
   .floating-review-panel .panel-body {
     overflow-y: auto;
     flex-grow: 1;
@@ -652,7 +635,6 @@
     color: var(--rv-ink);
   }
   .rv .min-w-0 { min-width: 0; }
-  .rv.minimized { border-radius: 14px !important; }
 
   /* ---------- header ---------- */
   .rv-header {
@@ -893,13 +875,6 @@
   .rv-header-icon:hover .rv-logo-arrows { animation: rvSpin .9s ease-in-out; }
   .rv-icon-btn svg { width: 14px; height: 14px; display: block; }
   .rv-icon-btn { flex-shrink: 0; }
-  .rv.minimized { width: 340px; min-width: 340px; }
-  .rv.minimized .rv-header { padding: 0 10px; height: 100%; }
-  .rv.minimized .rv-header-icon { width: 30px; height: 30px; }
-  .rv.minimized .rv-header-icon::after { display: none; }
-  .rv.minimized .rv-logo { width: 17px; height: 17px; }
-  .rv.minimized .rv-header-title { font-size: .9rem; }
-  .recovery-reopen-chip .rv-logo { width: 18px; height: 18px; }
 
   /* ---------- tabs: failed / ready to retry ---------- */
   .rv-tabs { display: flex; gap: 6px; padding: 8px 12px 0; border-bottom: 1px solid var(--rv-line); flex-shrink: 0; }
@@ -1070,7 +1045,6 @@
     width: min(1280px, 96vw); height: min(90vh, 860px);
     max-width: 96vw; max-height: 94vh; min-width: 640px; min-height: 480px;
   }
-  .rv.floating-review-panel.minimized { width: 280px; height: 48px; min-width: 280px; min-height: 48px; }
   .rv .rv-body { overflow-y: auto; overflow-x: hidden; scrollbar-width: thin; }
   .rv .rv-main { min-height: 460px; grid-template-columns: clamp(240px, 24cqw, 320px) minmax(0, 1fr); }
   .rv .rv-records { min-height: 420px; }
@@ -1127,6 +1101,64 @@
     background: var(--rv-blue-soft); border-bottom: 1px solid #c9dcfa; color: #1f4fa3; font-size: .8rem; animation: rvPop .2s ease;
   }
   .rv-selbar .rv-btn { padding: 6px 12px; }
+
+  /* =====================================================================
+     RECOVERY DOCK (bottom-right): minimized pill + reopen chip
+     ===================================================================== */
+  .rv.floating-review-panel.recovery-panel.minimized {
+    top: auto !important;
+    left: auto !important;
+    right: max(24px, env(safe-area-inset-right));
+    bottom: max(24px, env(safe-area-inset-bottom));
+    width: 340px;
+    min-width: 0;
+    max-width: calc(100vw - 48px);
+    height: 52px;
+    min-height: 52px;
+    max-height: 52px;
+    border-radius: 26px !important;
+    container-type: normal; /* inline-size containment breaks intrinsic sizing of a docked pill */
+    resize: none;
+    overflow: hidden;
+    cursor: pointer;
+    transition: box-shadow 0.2s ease; /* no width/height tween: anchor switches top/left -> bottom/right */
+  }
+
+  .rv.floating-review-panel.recovery-panel.minimized .rv-header {
+    height: 100%;
+    padding: 0 10px;
+    gap: 8px;
+  }
+
+  .rv.floating-review-panel.recovery-panel.minimized .rv-header > .d-flex:first-child {
+    flex: 1 1 auto;
+    min-width: 0;
+  }
+
+  .rv.floating-review-panel.recovery-panel.minimized .rv-header .gap-3 { gap: 10px !important; }
+  .rv.floating-review-panel.recovery-panel.minimized .rv-header-icon { width: 30px; height: 30px; }
+  .rv.floating-review-panel.recovery-panel.minimized .rv-header-icon::after { display: none; }
+  .rv.floating-review-panel.recovery-panel.minimized .rv-logo { width: 17px; height: 17px; }
+  .rv.floating-review-panel.recovery-panel.minimized .rv-header-title { font-size: 0.9rem; gap: 6px; }
+  .rv.floating-review-panel.recovery-panel.minimized .rv-mini-badge { flex-shrink: 0; white-space: nowrap; }
+  .rv.floating-review-panel.recovery-panel.minimized .rv-icon-btn { flex-shrink: 0; }
+
+  .recovery-reopen-chip {
+    position: fixed;
+    right: max(24px, env(safe-area-inset-right));
+    bottom: max(24px, env(safe-area-inset-bottom));
+    z-index: 1100;
+    max-width: calc(100vw - 48px);
+    padding: 10px 18px;
+    border-radius: 999px;
+    line-height: 1;
+    white-space: nowrap;
+  }
+
+  .recovery-reopen-chip .rv-logo { width: 18px; height: 18px; flex-shrink: 0; }
+
+  /* scroll clearance so the dock never covers the last mapping rows / Actions column */
+  .rv-dock-spacer { height: 84px; flex-shrink: 0; }
 </style>
 
 @if (isGlobalLoading) {
@@ -3511,4 +3543,8 @@
   <svg class="rv-logo" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.1" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><g class="rv-logo-arrows"><polyline points="23 4 23 10 17 10"/><polyline points="1 20 1 14 7 14"/><path d="M3.51 9a9 9 0 0 1 14.85-3.36L23 10M1 14l4.64 4.36A9 9 0 0 0 20.49 15"/></g><circle cx="12" cy="12" r="2.7" fill="#fde68a" stroke="none"/></svg> Fix &amp; retry
   @if (retryCount > 0) { <span class="badge bg-light text-danger">{{ retryCount }}</span> }
 </button>
+}
+
+@if (canReopenRecovery || (showRecoveryPanel && recoveryMinimized)) {
+<div class="rv-dock-spacer" aria-hidden="true"></div>
 }
