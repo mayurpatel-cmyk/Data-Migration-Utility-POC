@@ -38,6 +38,7 @@ interface FieldMeta {
   updateable?: boolean;
   picklistValues?: any[];
   hubspotType?: string;
+  custom?: boolean; // false for a CRM's standard / system fields
 }
 
 interface FilterCondition {
@@ -418,9 +419,13 @@ isProfileDropdownOpen = false;
     if (!this.isPicklistSyncSupported || !mapping.sourceField || !mapping.targetField) return false;
     const s = this.getFieldMeta(mapping.sourceField, 'source')?.type;
     const t = this.getFieldMeta(mapping.targetField, 'target')?.type;
+    // Zendesk standard (system) fields have fixed values that can't be created through the API, so the sync
+    // button is only offered for custom Zendesk fields. Zendesk flags each field as custom or standard.
+    const targetMeta = this.getFieldMeta(mapping.targetField, 'target');
     const targetIsZendeskSystemField =
       this.targetCrmId.toLowerCase() === 'zendesk' &&
-      ['status', 'priority', 'tickettype', 'type', 'customstatus'].includes(this.normalizeFieldType(t));
+      (!!targetMeta && targetMeta.custom !== true ||
+       ['status', 'priority', 'tickettype', 'type', 'customstatus'].includes(this.normalizeFieldType(t)));
     const ok = !targetIsZendeskSystemField &&
                this.isPicklistTypeForCrm(this.sourceCrmId.toLowerCase(), s) &&
                this.isPicklistTypeForCrm(this.targetCrmId.toLowerCase(), t);

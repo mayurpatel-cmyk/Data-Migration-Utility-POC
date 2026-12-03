@@ -91,8 +91,6 @@ def _fmt_error(item: Optional[dict]) -> str:
 
 
 def _fmt_http(res) -> str:
-    # "Temporary" makes resumable_runner.TRANSIENT_ROW_RE re-send the row automatically (Zendesk's own wording,
-    # e.g. "RateLimited", would not match it).
     prefix = "Temporary (rate limit / service unavailable): " if res.status_code in (429, 503) else ""
     return f"{prefix}HTTP {res.status_code}: {res.text[:400]}"
 
@@ -269,7 +267,7 @@ class ZendeskMigrator:
 
     async def _extract_export(self, client, base, headers, user_id, plural, query, time_clause, send_log):
         sing = SEARCH_EXPORT_TYPES[plural]
-        clean = re.sub(r"type:[a-zA-Z0-9_]+", "", query or "", flags=re.IGNORECASE).strip()
+        clean = re.sub(r"(?<![A-Za-z0-9_])type:[a-zA-Z0-9_]+", "", query or "", flags=re.IGNORECASE).strip()  # keeps ticket_type:
         final = f"{' '.join(p for p in (clean, time_clause) if p)} type:{sing}".strip()
         url = f"{base}/search/export.json?filter[type]={sing}&query={urllib.parse.quote(final)}&page[size]=1000"
         out: List[dict] = []

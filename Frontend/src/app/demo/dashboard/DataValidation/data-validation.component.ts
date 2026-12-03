@@ -990,8 +990,12 @@ export class DataValidationComponent implements OnInit, OnDestroy {
       const isReq = meta ? (meta.isRequired === true) : false;
 
       const picklistVals = meta && meta.picklistValues
-        ? meta.picklistValues.filter((p: any) => p.active).map((p: any) => p.value.toLowerCase())
+        ? meta.picklistValues
+            .filter((p: any) => typeof p === 'string' || p.active)
+            .map((p: any) => String(typeof p === 'string' ? p : p.value).toLowerCase())
         : [];
+
+      const isZendeskStandardField = (this.targetCrmId || '').toLowerCase() === 'zendesk' && !!meta && meta.custom !== true;
 
         const fieldLength = meta ? meta.length : null;
 
@@ -1004,7 +1008,7 @@ export class DataValidationComponent implements OnInit, OnDestroy {
         isRequired: isReq,
         picklistValues: picklistVals,
         // Missing picklist values are created in the target during migration, so validation must not reject them.
-        syncPicklistValues: meta?.type === 'picklist' || meta?.type === 'multipicklist',
+        syncPicklistValues: (meta?.type === 'picklist' || meta?.type === 'multipicklist') && !isZendeskStandardField,
         skipValidation: m.type === 'reference',
         maxLength: fieldLength,
         referenceTo: meta?.referenceTo,

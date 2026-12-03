@@ -7,6 +7,7 @@ import httpx
 from fastapi import HTTPException
 
 from app.services.crm_service import CrmService
+from app.services.zendesk_common import SYSTEM_FIELDS as _ZD_SYSTEM_FIELDS, classify_object as _zd_classify_object
 from app.services.picklist_sync_service import (
     PicklistSyncError,
     PicklistSyncService,
@@ -81,6 +82,8 @@ class _BaseProvider:
 # HUBSPOT: /crm/v3/properties/{object}/{property}
 # =========================================================
 class _HubspotProvider(_BaseProvider):
+    CAN_REACTIVATE = True   # an option an admin HID is shown again (hidden=False) instead of being ignored
+
     @staticmethod
     async def read_field(session: _CrmSession, obj: str, field: str) -> Optional[Dict[str, Any]]:
         res = await session.request("GET", f"/crm/v3/properties/{obj}/{field}")
@@ -106,19 +109,32 @@ class _HubspotProvider(_BaseProvider):
             raise PicklistSyncError(f"'{field}' gets its options from an external source and can't be edited.")
 
         options = [dict(o) for o in prop.get("options") or []]
-        present = cls._present(options)
+        index = {str(o.get("value", "")).strip().lower(): o for o in options}
         max_order = max((o.get("displayOrder", -1) for o in options), default=-1)
 
         added: List[str] = []
         for m in missing:
-            if m["value"].lower() in present:
+            existing = index.get(m["value"].strip().lower())
+            if existing is not None:
+                if existing.get("hidden"):
+                    existing["hidden"] = False      # hidden option -> visible again
+                    added.append(m["value"])
                 continue
             order = max_order + 1 + len(added) if max_order >= 0 else -1
             options.append({"label": m["label"], "value": m["value"], "displayOrder": order, "hidden": False})
             added.append(m["value"])
 
         if added:
-            await session.request("PATCH", f"/crm/v3/properties/{obj}/{field}", json={"options": options})
+            res = await session.request("PATCH", f"/crm/v3/properties/{obj}/{field}", json={"options": options})
+            try:
+                after = res.json().get("options") or []
+            except (ValueError, AttributeError):
+                after = []
+            if after:
+                live = {str(o.get("value", "")).strip().lower(): not o.get("hidden", False) for o in after}
+                hidden = [v for v in added if live.get(v.strip().lower()) is not True]
+                if hidden:
+                    raise PicklistSyncError(f"not visible after write: {', '.join(hidden)}")
         return added
 
 
@@ -200,6 +216,11 @@ class _ZohoProvider(_BaseProvider):
 # =========================================================
 class _ZendeskProvider(_BaseProvider):
     STANDARD = {"tickets": "ticket_fields", "users": "user_fields", "organizations": "organization_fields"}
+    CUSTOM_NAME = {
+        "tickets": re.compile(r"custom_field_(\d+)"),
+        "users": re.compile(r"user_field_([A-Za-z0-9_]+)"),
+        "organizations": re.compile(r"organization_field_([A-Za-z0-9_]+)"),
+    }
     PICKLIST_TYPES = {"tagger", "dropdown", "multiselect"}
 
     @staticmethod
@@ -209,23 +230,46 @@ class _ZendeskProvider(_BaseProvider):
 
     @classmethod
     def _locate(cls, obj: str, field: str) -> Dict[str, str]:
-        o = obj.strip().lower()
-        if o in cls.STANDARD:
-            m = re.fullmatch(r"custom_field_(\d+)", field)
+        # same classification as the metadata service: 'ticket' == 'tickets', custom object keys are lowercase
+        kind, name = _zd_classify_object(obj)
+        if kind == "standard":
+            if name not in cls.STANDARD:
+                raise PicklistSyncError(f"Zendesk {name} have no custom picklist fields.")
+            m = cls.CUSTOM_NAME[name].fullmatch(field)
             if not m:
                 raise PicklistSyncError(f"'{field}' is a Zendesk system field; only custom dropdown/multi-select fields can be extended.")
-            collection = cls.STANDARD[o]
+            collection = cls.STANDARD[name]
             return {"kind": "standard", "path": f"/{collection}/{m.group(1)}", "wrap": collection[:-1], "method": "PUT"}
         return {
             "kind": "custom_object",
-            "path": f"/custom_objects/{obj}/fields/{field}",
+            "path": f"/custom_objects/{name}/fields/{field}",
             "wrap": "custom_object_field",
             "method": "PATCH",
         }
 
     @classmethod
+    def _system_field_info(cls, obj: str, field: str) -> Optional[Dict[str, Any]]:
+        """A Zendesk standard picklist (status, priority, type, role) has fixed values. They are real values the
+        records will carry, so they must be readable as a SOURCE (to be created in the destination before the data
+        load, active) but the field itself is read-only as a TARGET (`readonly`: callers must never extend it)."""
+        kind, name = _zd_classify_object(obj)
+        if kind != "standard":
+            return None
+        for fname, _label, ftype, _req, _writable, _ref, options in _ZD_SYSTEM_FIELDS.get(name, []):
+            if fname == field and ftype in ("picklist", "multipicklist") and options:
+                return {
+                    "values": [{"value": o, "label": re.sub(r"[_\-]+", " ", o).title(), "active": True} for o in options],
+                    "multi": ftype == "multipicklist",
+                    "readonly": True,
+                }
+        return None
+
+    @classmethod
     async def read_field(cls, session: _CrmSession, obj: str, field: str) -> Optional[Dict[str, Any]]:
-        loc = cls._locate(obj, field)
+        try:
+            loc = cls._locate(obj, field)
+        except PicklistSyncError:
+            return cls._system_field_info(obj, field)
         res = await session.request("GET", loc["path"])
         data = res.json().get(loc["wrap"]) or {}
         if data.get("type") not in cls.PICKLIST_TYPES:
@@ -238,6 +282,8 @@ class _ZendeskProvider(_BaseProvider):
 
     @classmethod
     async def add(cls, session, obj, field, info, missing) -> List[str]:
+        if info.get("readonly"):
+            raise PicklistSyncError(f"'{field}' is a Zendesk standard field; its values are fixed and cannot be extended.")
         loc = info["loc"]
         options: List[Dict[str, Any]] = []
         for o in info["raw"].get("custom_field_options") or []:
@@ -263,6 +309,7 @@ class _ZendeskProvider(_BaseProvider):
 # =========================================================
 class _SalesforceProvider(_BaseProvider):
     PICKLIST_TYPES = {"picklist", "multipicklist"}
+    CAN_REACTIVATE = True   # an INACTIVE value is re-activated (PicklistSyncService._append_entries) instead of ignored
 
     @classmethod
     async def read_field(cls, session: _SalesforceSession, obj: str, field: str) -> Optional[Dict[str, Any]]:
@@ -296,10 +343,18 @@ class _SalesforceProvider(_BaseProvider):
         except (TypeError, KeyError, AttributeError):
             added = await PicklistSyncService._add_values(session, obj, field, [m["value"] for m in missing], meta)
         if added:
-            try:
-                await PicklistSyncService._add_to_record_types(session, obj, field, added)
-            except Exception as e:  # never fail the whole sync because record-type assignment failed
-                logger.warning("Record type assignment failed for %s.%s: %s", obj, field, e)
+            # Prove it: describe again (no cache) and require every value we wrote to be ACTIVE. Otherwise the data
+            # load would hit a value that is not active and Salesforce would create/keep it as an INACTIVE entry.
+            fresh = (await session.describe_fields(obj, refresh=True)).get(field) or {}
+            live = {str(v.get("value", "")).strip().lower(): v.get("active", True) for v in fresh.get("picklistValues") or []}
+            not_active = [v for v in added if live.get(str(v).strip().lower()) is not True]
+            if not_active:
+                raise PicklistSyncError(f"not active after write: {', '.join(not_active)}")
+            if hasattr(PicklistSyncService, "_add_to_record_types"):
+                try:
+                    await PicklistSyncService._add_to_record_types(session, obj, field, added)
+                except Exception as e:  # never fail the whole sync because record-type assignment failed
+                    logger.warning("Record type assignment failed for %s.%s: %s", obj, field, e)
         return added
 
 
@@ -334,7 +389,12 @@ class MultiCrmPicklistSyncService:
 
     @staticmethod
     def _missing(target_provider, source_info: Dict[str, Any], target_info: Dict[str, Any]) -> List[Dict[str, str]]:
-        existing = {target_provider.normalize(v["value"]).lower() for v in target_info["values"]}
+        can_reactivate = getattr(target_provider, "CAN_REACTIVATE", False)
+        existing = {
+            target_provider.normalize(v["value"]).lower()
+            for v in target_info["values"]
+            if v.get("active", True) or not can_reactivate     # an inactive value is NOT "already there"
+        }
         missing, seen = [], set()
         for v in source_info["values"]:
             if not v.get("active", True):
@@ -401,6 +461,9 @@ class MultiCrmPicklistSyncService:
 
             if not src_info or not tgt_info:
                 await send_log(f"[{target_object}] Picklist Sync: {src_name} -> {tgt_name} is not a picklist pair; skipped.")
+                continue
+            if tgt_info.get("readonly"):
+                await send_log(f"[{target_object}] Picklist Sync: {tgt_name} is a Zendesk standard field with fixed values; skipped.")
                 continue
 
             missing = cls._missing(target_provider, src_info, tgt_info)
@@ -532,6 +595,9 @@ class MultiCrmPicklistSyncService:
                 if not auto:
                     await send_log(f"[{target_object}] Picklist Sync: {tgt_name} is not a picklist in the target; skipped.")
                 continue
+            if info.get("readonly"):
+                skipped[tgt_name] = "standard Zendesk field with fixed values"
+                continue
             if info.get("controlled"):
                 skipped[tgt_name] = "dependent picklist (values must also be assigned to a controlling value)"
                 await send_log(
@@ -547,6 +613,7 @@ class MultiCrmPicklistSyncService:
 
             missing: List[Dict[str, str]] = []
             inactive: List[str] = []
+            reactivate: List[Dict[str, str]] = []
             too_long: List[str] = []
             for value in found:
                 norm = provider.normalize(value)
@@ -554,7 +621,10 @@ class MultiCrmPicklistSyncService:
                 if key in existing_active:
                     continue
                 if key in existing_inactive:
-                    inactive.append(value)
+                    if getattr(provider, "CAN_REACTIVATE", False):
+                        reactivate.append({"value": norm, "label": value})   # the provider switches it back on
+                    else:
+                        inactive.append(value)
                     continue
                 if len(norm) > MAX_PICKLIST_VALUE_LENGTH:
                     too_long.append(value[:40] + "...")
@@ -568,6 +638,7 @@ class MultiCrmPicklistSyncService:
                 "missing": [v["value"] for v in missing],
                 "missingRowCounts": {v["value"]: found.get(v["label"], 0) for v in missing},
                 "inactive": inactive,
+                "reactivate": [v["value"] for v in reactivate],
                 "tooLong": too_long,
             }
 
@@ -581,7 +652,12 @@ class MultiCrmPicklistSyncService:
                     f"[{target_object}] Picklist Sync: {tgt_name}: {len(too_long)} value(s) longer than "
                     f"{MAX_PICKLIST_VALUE_LENGTH} characters were not created."
                 )
-            if not missing:
+            if reactivate:
+                await send_log(
+                    f"[{target_object}] Picklist Sync: {tgt_name}: re-activating {len(reactivate)} INACTIVE value(s): "
+                    f"{', '.join(v['value'] for v in reactivate[:5])}{' ...' if len(reactivate) > 5 else ''}"
+                )
+            if not missing and not reactivate:
                 if not auto:
                     await send_log(f"[{target_object}] Picklist Sync: {tgt_name} already contains every value in '{csv_field}'.")
                 continue
@@ -600,9 +676,9 @@ class MultiCrmPicklistSyncService:
 
             await send_log(f"[{target_object}] Picklist Sync: creating {len(missing)} missing value(s) in {tgt_name}: {sample}")
             try:
-                added = await provider.add(target, target_object, tgt_name, info, missing)
+                added = await provider.add(target, target_object, tgt_name, info, missing + reactivate)
                 created[tgt_name] = added
-                await send_log(f"[{target_object}] Picklist Sync: {tgt_name} updated ({len(added)} value(s) added).")
+                await send_log(f"[{target_object}] Picklist Sync: {tgt_name} updated ({len(added)} value(s) added or re-activated).")
             except (PicklistSyncError, httpx.HTTPError) as e:
                 logger.warning("CSV picklist sync failed for %s.%s: %s", target_object, tgt_name, e)
                 failed[tgt_name] = str(e)

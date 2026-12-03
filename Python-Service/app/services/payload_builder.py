@@ -1,13 +1,10 @@
 import math
 import logging
+import re
 
 logger = logging.getLogger(__name__)
 
-# Types whose values legitimately arrive as "123.0" (float-ified by pandas/Excel) and must be "123".
-# Plain text/picklist columns are NOT in this set: "3.0" in a version field must stay "3.0".
 _DOT_ZERO_TYPES = {"phone", "reference", "number", "integer", "double", "currency", "percent", "float"}
-# Only pandas/NumPy artifacts count as "no value". Real words such as "Nan", "Null" or "None" (they are
-# surnames and product names) are kept. A job can add its own list with options["nullStrings"].
 _DEFAULT_NULL_STRINGS = ("", "nan", "NaN", "NaT", "<NA>")
 _TRUE_VALUES = {"true", "1", "1.0", "yes", "y", "t", "on"}
 _FALSE_VALUES = {"false", "0", "0.0", "no", "n", "f", "off"}
@@ -190,6 +187,19 @@ class PayloadBuilderService:
                     # multi-selects arrive as "a;b;c" (or a tag string): Zendesk needs a JSON array
                     if mapping.get("type") in ("multipicklist", "multiselect") and isinstance(csv_val, str):
                         csv_val = [p.strip() for p in csv_val.split(";") if p.strip()]
+
+                    zd_is_custom_field = (
+                        (target_field.startswith("custom_field_") and target_field[len("custom_field_"):].isdigit())
+                        or target_field.startswith(("user_field_", "organization_field_"))
+                        or (not zd_is_standard and target_field not in ("name", "external_id", "id"))
+                    )
+                    if zd_is_custom_field and mapping.get("type") in ("picklist", "multipicklist", "multiselect"):
+                        def _zd_option_value(v):
+                            return re.sub(r"\s+", "_", str(v).strip().lower())
+                        if isinstance(csv_val, list):
+                            csv_val = [_zd_option_value(v) for v in csv_val if str(v).strip()]
+                        elif csv_val is not None and str(csv_val).strip():
+                            csv_val = _zd_option_value(csv_val)
 
                     if target_ext_id_field and target_field == target_ext_id_field:
                         target_record["external_id"] = csv_val
