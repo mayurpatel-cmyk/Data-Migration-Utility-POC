@@ -1200,6 +1200,33 @@
   }
 
   .recovery-reopen-chip .rv-logo { width: 18px; height: 18px; flex-shrink: 0; filter: none; }
+  .btn.recovery-reopen-chip,
+  .btn.recovery-reopen-chip:hover,
+  .btn.recovery-reopen-chip:focus,
+  .btn.recovery-reopen-chip:focus-visible,
+  .btn.recovery-reopen-chip:active {
+    background-color: #dc3545;
+    border: 1px solid #dc3545;
+    color: #ffffff;
+    font-weight: 600;
+    transform: none;
+    filter: none;
+  }
+  .recovery-reopen-chip .rv-chip-count {
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+    min-width: 22px;
+    height: 20px;
+    padding: 0 7px;
+    border-radius: 999px;
+    background-color: #ffffff !important;
+    color: #dc3545 !important;
+    font-size: 0.72rem;
+    font-weight: 800;
+    line-height: 1;
+    box-shadow: 0 1px 2px rgba(0, 0, 0, 0.18);
+  }
 
   /* scroll clearance so the dock never covers the last mapping rows / Actions column */
   .rv-dock-spacer { height: 84px; flex-shrink: 0; }
@@ -3620,7 +3647,7 @@
 <button class="btn btn-danger shadow recovery-reopen-chip d-flex align-items-center gap-2" (click)="reopenRecoveryPanel()"
   title="Reopen the Migration Recovery panel">
   <svg class="rv-logo" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><polyline points="17 1 21 5 17 9"/><path d="M3 11V9a4 4 0 0 1 4-4h14"/><polyline points="7 23 3 19 7 15"/><path d="M21 13v2a4 4 0 0 1-4 4H3"/></svg> Fix &amp; retry
-  @if (retryCount > 0) { <span class="badge bg-light text-danger">{{ retryCount }}</span> }
+  @if (retryCount > 0) { <span class="rv-chip-count">{{ retryCount }}</span> }
 </button>
 }
 
