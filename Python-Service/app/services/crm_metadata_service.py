@@ -402,6 +402,7 @@ class CrmMetadataService:
                         "name": api_name,
                         "label": f.get("label"),
                         "type": type_mapping.get(f.get("type"), "string"),
+                        "hubspotType": f.get("type"),   # raw type: date (midnight UTC) vs datetime
                         "isRequired": False, 
                         "custom": not f.get("hubspotDefined", True),
                         "referenceTo": f.get("referencedObjectType"),

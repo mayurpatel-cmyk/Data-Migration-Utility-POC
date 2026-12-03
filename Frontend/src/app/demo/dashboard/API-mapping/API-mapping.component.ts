@@ -36,6 +36,15 @@ interface FieldMeta {
   idLookup?: boolean;
   createable?: boolean;
   updateable?: boolean;
+  picklistValues?: any[];
+  hubspotType?: string;
+}
+
+interface FilterCondition {
+  field: string;
+  operator: string;
+  value: string;
+  value2: string; // second value, only used by the "between" operator
 }
 
 interface FieldAccessViolation {
@@ -389,12 +398,10 @@ isProfileDropdownOpen = false;
   batchSize: number = 5000;
   migrationQueue: any[] = [];
 
-  // Files & Attachments
   migrateAttachments = false;
   migrateFiles = false;
   pendingFileMigrationBudget: FileMigrationBudget | null = null;
 
-  // Pre-flight (informational)
   fileMigrationBudgetPreview: FileMigrationBudgetPreview | null = null;
   isCheckingFileMigrationBudget = false;
   fileMigrationBudgetPreviewError: string | null = null;
@@ -480,7 +487,7 @@ get fileMigrationNotes(): string[] {
 
   // --- EXPANDABLE QUERY EDITOR ---
   isQueryEditorExpanded = false;
-  queryEditorHeight = 120;
+  queryEditorHeight = 120; // px; also changes when the user drags the resize handle
 
   async loadMigratedParents(): Promise<void> {
     try {
@@ -499,7 +506,7 @@ get fileMigrationNotes(): string[] {
   buildScopeSuggestions(): void {
     this.scopeSuggestions = [];
     const crm = (this.sourceCrmId || '').toLowerCase();
-    if (crm !== 'salesforce' || !this.selectedSourceObject) return;
+    if (crm !== 'salesforce' || !this.selectedSourceObject) return; // Zoho excluded: the Id map stores truncated Ids
 
     const fields = this.allSourceFields.length > 0 ? this.allSourceFields : this.sourceFields;
     const cols = ['Id', ...fields
@@ -594,7 +601,7 @@ get fileMigrationNotes(): string[] {
 
   this.sourceSystem = this.sourceCrmId;
   this.targetSystem = this.targetCrmId;
-  this.migrationTimeFilter.field = this.timeFilterFieldOptions[0]?.value || '';
+  this.migrationTimeFilter.field = this.timeFilterFieldOptions[0]?.value || ''; this.syncTimeFilterField();
   this.batchSize = this.batchConfig.default;
 
   localStorage.setItem('source_crm_slot', this.sourceCrmId);
@@ -967,6 +974,7 @@ private showSchemaLoader(): void {
 
 migrationTimeFilter = {
   field: '',
+  fieldType: '' as string, // 'date' for HubSpot date-only properties, otherwise ''
   startDate: '' as string, // ISO yyyy-MM-dd
   endDate: '' as string,   // ISO yyyy-MM-dd
   utcOffsetMinutes: -new Date().getTimezoneOffset()
@@ -982,22 +990,78 @@ get timeFilterFieldOptions(): { value: string; label: string }[] {
       { value: 'Created_Time', label: 'Created' }
     ];
   }
-  if (crm === 'zendesk') {
-    return [
-      { value: 'updated', label: 'Last Updated' },
-      { value: 'created', label: 'Created' }
-    ];
-  }
-  if (crm === 'hubspot') {
-    return [
-      { value: 'hs_lastmodifieddate', label: 'Last Modified' },
-      { value: 'createdate', label: 'Created' }
-    ];
-  }
+  if (crm === 'zendesk') return this.zendeskTimeFilterOptions();
+  if (crm === 'hubspot') return this.hubspotTimeFilterOptions();
   return [
     { value: 'LastModifiedDate', label: 'Last Modified' },
     { value: 'CreatedDate', label: 'Created' }
   ];
+}
+
+// Zendesk search objects have more searchable dates than the generic created / updated pair
+private zendeskSearchObjectKind(): 'ticket' | 'user' | 'organization' | null {
+  let n = (this.selectedSourceObject || '').toLowerCase();
+  if (n.endsWith('s')) n = n.slice(0, -1);
+  return n === 'ticket' || n === 'user' || n === 'organization' ? n : null;
+}
+
+private zendeskTimeFilterOptions(): { value: string; label: string }[] {
+  const base = [
+    { value: 'updated', label: 'Last Updated' },
+    { value: 'created', label: 'Created' }
+  ];
+  switch (this.zendeskSearchObjectKind()) {
+    case 'ticket':
+      return [...base, { value: 'solved', label: 'Solved' }, { value: 'due_date', label: 'Due Date' }];
+    case 'user':
+      return [...base, { value: 'last_login', label: 'Last Login' }];
+    default:
+      return base; // organizations, groups, macros, triggers, views and custom objects
+  }
+}
+
+// HubSpot: offer the date properties this object really has (contacts, companies, deals, tickets, custom objects...)
+private hubspotTimeFilterOptions(): { value: string; label: string }[] {
+  const fallback = [
+    { value: 'hs_lastmodifieddate', label: 'Last Modified' },
+    { value: 'createdate', label: 'Created' }
+  ];
+  // per-stage / per-pipeline timestamps would bury the useful fields
+  const noisy = ['hs_date_entered_', 'hs_date_exited_', 'hs_v2_date_', 'hs_v2_latest_time_', 'hs_time_in_'];
+  const dates = this.allSourceFields.filter((f) => f.type === 'date' && !noisy.some((p) => f.name.startsWith(p)));
+  if (!dates.length) return fallback;
+  // custom objects use hs_createdate, standard objects use createdate
+  const rank = (n: string) => (/^(hs_)?lastmodifieddate$/.test(n) ? 0 : /^(hs_)?createdate$/.test(n) ? 1 : 2);
+  const used = new Set<string>();
+  return dates
+    .slice()
+    .sort((a, b) => rank(a.name) - rank(b.name) || (a.label || a.name).localeCompare(b.label || b.name))
+    .map((f) => {
+      let label = rank(f.name) === 0 ? 'Last Modified' : rank(f.name) === 1 ? 'Created' : f.label || f.name;
+      if (used.has(label)) label = `${label} (${f.name})`;
+      used.add(label);
+      return { value: f.name, label };
+    });
+}
+
+private currentTimeFilterFieldType(): string {
+  if ((this.sourceSystem || '').toLowerCase() !== 'hubspot') return '';
+  const meta = this.allSourceFields.find((f) => f.name === this.migrationTimeFilter.field);
+  return meta?.hubspotType === 'date' ? 'date' : '';
+}
+
+// Keep the chosen date field valid for the selected object (call after the object or its fields change)
+syncTimeFilterField(): void {
+  const options = this.timeFilterFieldOptions;
+  if (!options.some((o) => o.value === this.migrationTimeFilter.field)) {
+    this.migrationTimeFilter.field = options[0]?.value || '';
+  }
+  this.migrationTimeFilter.fieldType = this.currentTimeFilterFieldType();
+}
+
+onTimeFilterFieldChange(): void {
+  this.migrationTimeFilter.fieldType = this.currentTimeFilterFieldType();
+  this.triggerLivePreview();
 }
 
 get todayIsoDate(): string {
@@ -1864,8 +1928,467 @@ onReviewPanelDrag(event: MouseEvent): void {
   ]
 }`;
 
+  // ==========================================================
+  // FILTER HELPER (Zendesk + HubSpot)
+  // ==========================================================
+  isFilterHelperOpen = false;
+  filterHelperJoin: 'AND' | 'OR' = 'AND';
+  filterConditions: FilterCondition[] = [];
+  private fhFieldsCache: { key: any; mode: string | null; list: { name: string; label: string }[] } | null = null;
+
+  get filterHelperMode(): 'zendesk-search' | 'zendesk-custom' | 'hubspot' | null {
+    if (!this.selectedSourceObject) return null;
+    const crm = (this.sourceCrmId || '').toLowerCase();
+    if (crm === 'hubspot') return 'hubspot';
+    if (crm === 'zendesk') {
+      return this.isStandardZendeskObject(this.selectedSourceObject) ? 'zendesk-search' : 'zendesk-custom';
+    }
+    return null;
+  }
+
+  get isFilterHelperCrm(): boolean {
+    return this.filterHelperMode !== null;
+  }
+
+  get filterHelperAllowsOr(): boolean {
+    return this.filterHelperMode !== 'zendesk-search';
+  }
+
+  private get filterBaseFields(): FieldMeta[] {
+    // allSourceFields keeps read-only fields such as created / updated dates, which are valid to filter on
+    return this.allSourceFields.length ? this.allSourceFields : this.sourceFields;
+  }
+
+  get filterHelperFields(): { name: string; label: string }[] {
+    const mode = this.filterHelperMode;
+    const base = this.filterBaseFields;
+    if (this.fhFieldsCache && this.fhFieldsCache.key === base && this.fhFieldsCache.mode === mode) {
+      return this.fhFieldsCache.list;
+    }
+    const list = base
+      .filter((f) => !!f.name)
+      .map((f) => ({ name: f.name, label: f.label || f.name }))
+      .sort((a, b) => a.label.localeCompare(b.label));
+    this.fhFieldsCache = { key: base, mode, list };
+    return list;
+  }
+
+  // ---- what kind of value a field holds (drives the conditions and the input shown) ----
+  getFilterKind(fieldName: string): 'date' | 'number' | 'boolean' | 'picklist' | 'text' {
+    const meta = this.filterBaseFields.find((f) => f.name === fieldName);
+    const t = (meta?.type || '').toLowerCase();
+    if (t.includes('date') || t === 'time') return 'date';
+    if (['number', 'integer', 'int', 'double', 'decimal', 'currency', 'percent', 'long'].includes(t)) return 'number';
+    if (['boolean', 'bool', 'checkbox'].includes(t)) return 'boolean';
+    if (t.includes('picklist') || t.includes('enumeration') || t === 'dropdown' || t === 'tagger' || t.includes('select')) return 'picklist';
+    if ((meta?.picklistValues || []).length > 0) return 'picklist';
+    return 'text';
+  }
+
+  getFilterValueOptions(c: FilterCondition): string[] {
+    const meta = this.filterBaseFields.find((f) => f.name === c.field);
+    const kind = this.getFilterKind(c.field);
+    if (kind === 'boolean') return ['true', 'false'];
+    return (meta?.picklistValues || [])
+      .map((v: any) => (v && typeof v === 'object' ? (v.value ?? v.label ?? '') : v))
+      .map((v: any) => String(v))
+      .filter((v: string) => v !== '');
+  }
+
+  getFilterOperators(c: FilterCondition): { value: string; label: string }[] {
+    const mode = this.filterHelperMode;
+    const kind = this.getFilterKind(c.field);
+    const isOrdinal = ['status', 'priority'].includes((c.field || '').toLowerCase());
+
+    if (mode === 'zendesk-search') {
+      switch (kind) {
+        case 'date':
+          return [
+            { value: '>=', label: 'is on or after' }, { value: '<=', label: 'is on or before' },
+            { value: '>', label: 'is after' }, { value: '<', label: 'is before' },
+            { value: ':', label: 'is on' }, { value: 'between', label: 'is between (date range)' }
+          ];
+        case 'number':
+          return [
+            { value: ':', label: 'equals' }, { value: '-:', label: 'does not equal' },
+            { value: '>', label: 'is greater than' }, { value: '<', label: 'is less than' },
+            { value: '>=', label: 'is greater than or equal' }, { value: '<=', label: 'is less than or equal' },
+            { value: 'between', label: 'is between' }
+          ];
+        case 'boolean':
+          return [{ value: ':', label: 'is' }];
+        case 'picklist':
+          return [
+            { value: ':', label: 'is' }, { value: '-:', label: 'is not' },
+            ...(isOrdinal ? [{ value: '<', label: 'is lower than' }, { value: '>', label: 'is higher than' }] : [])
+          ];
+        default:
+          return [{ value: ':', label: 'is / contains word' }, { value: '-:', label: 'is not' }, { value: '*', label: 'starts with' }];
+      }
+    }
+
+    if (mode === 'zendesk-custom') {
+      switch (kind) {
+        case 'date':
+        case 'number':
+          return [
+            { value: '$gte', label: kind === 'date' ? 'is on or after' : 'is greater than or equal' },
+            { value: '$lte', label: kind === 'date' ? 'is on or before' : 'is less than or equal' },
+            { value: '$gt', label: kind === 'date' ? 'is after' : 'is greater than' },
+            { value: '$lt', label: kind === 'date' ? 'is before' : 'is less than' },
+            { value: '$eq', label: kind === 'date' ? 'is on' : 'equals' },
+            { value: 'between', label: kind === 'date' ? 'is between (date range)' : 'is between' }
+          ];
+        default:
+          return [{ value: '$eq', label: 'equals' }];
+      }
+    }
+
+    if (mode === 'hubspot') {
+      const emptyOps = [{ value: 'HAS_PROPERTY', label: 'has a value' }, { value: 'NOT_HAS_PROPERTY', label: 'is empty' }];
+      switch (kind) {
+        case 'date':
+          return [
+            { value: 'GTE', label: 'is on or after' }, { value: 'LTE', label: 'is on or before' },
+            { value: 'GT', label: 'is after' }, { value: 'LT', label: 'is before' },
+            { value: 'EQ', label: 'is on' }, { value: 'between', label: 'is between (date range)' }, ...emptyOps
+          ];
+        case 'number':
+          return [
+            { value: 'EQ', label: 'equals' }, { value: 'NEQ', label: 'does not equal' },
+            { value: 'GT', label: 'is greater than' }, { value: 'GTE', label: 'is greater than or equal' },
+            { value: 'LT', label: 'is less than' }, { value: 'LTE', label: 'is less than or equal' },
+            { value: 'between', label: 'is between' }, ...emptyOps
+          ];
+        case 'boolean':
+          return [{ value: 'EQ', label: 'is' }, ...emptyOps];
+        case 'picklist':
+          return [
+            { value: 'EQ', label: 'is' }, { value: 'NEQ', label: 'is not' },
+            { value: 'IN', label: 'is any of (comma separated)' }, { value: 'NOT_IN', label: 'is none of (comma separated)' }, ...emptyOps
+          ];
+        default:
+          return [
+            { value: 'EQ', label: 'equals' }, { value: 'NEQ', label: 'does not equal' },
+            { value: 'CONTAINS_TOKEN', label: 'contains word' },
+            { value: 'IN', label: 'is any of (comma separated)' }, { value: 'NOT_IN', label: 'is none of (comma separated)' }, ...emptyOps
+          ];
+      }
+    }
+    return [];
+  }
+
+  operatorNeedsValue(op: string): boolean {
+    return op !== 'HAS_PROPERTY' && op !== 'NOT_HAS_PROPERTY';
+  }
+
+  getFilterInputType(c: FilterCondition): 'none' | 'text' | 'number' | 'date' | 'select' | 'dateRange' | 'numberRange' {
+    if (!this.operatorNeedsValue(c.operator)) return 'none';
+    const kind = this.getFilterKind(c.field);
+    if (c.operator === 'between') return kind === 'date' ? 'dateRange' : 'numberRange';
+    if (c.operator === 'IN' || c.operator === 'NOT_IN') return 'text';
+    if (kind === 'date') return 'date';
+    if (kind === 'number') return 'number';
+    if (kind === 'boolean') return 'select';
+    if (kind === 'picklist' && this.getFilterValueOptions(c).length > 0) return 'select';
+    return 'text';
+  }
+
+  getFilterPlaceholder(c: FilterCondition): string {
+    if (c.operator === 'IN' || c.operator === 'NOT_IN') return 'value1, value2';
+    if (c.operator === '*') return 'Starts with...';
+    return 'Value';
+  }
+
+  get filterHelperTips(): string[] {
+    switch (this.filterHelperMode) {
+      case 'zendesk-search':
+        return [
+          'All conditions must match (AND).',
+          'For a date range pick "is between" and choose the two dates.',
+          'Status and Priority use Zendesk\'s fixed values. "Status is lower than solved" means new, open, pending or hold.',
+          'Values with spaces are wrapped in quotes for you.'
+        ];
+      case 'zendesk-custom':
+        return [
+          'Choose AND to match all conditions, or OR to match any.',
+          'Field keys get the custom_object_fields. prefix automatically.',
+          'Dates are sent as YYYY-MM-DD (date-time fields cover the whole day).'
+        ];
+      case 'hubspot':
+        return [
+          'AND = every condition must match. OR = any condition can match.',
+          'HubSpot allows up to 6 filters with AND and 5 conditions with OR.',
+          'For "is any of", separate values with commas.'
+        ];
+      default:
+        return [];
+    }
+  }
+
+  get filterHelperPresets(): { key: string; label: string }[] {
+    const mode = this.filterHelperMode;
+    const has = (n: string) => this.filterHelperFields.some((f) => f.name.toLowerCase() === n);
+    const list: { key: string; label: string }[] = [];
+    if (mode === 'hubspot') {
+      if (has('createdate')) list.push({ key: 'created30', label: 'Created in the last 30 days' });
+      if (has('hs_lastmodifieddate')) list.push({ key: 'updated7', label: 'Updated in the last 7 days' });
+    } else if (mode === 'zendesk-search') {
+      list.push({ key: 'created30', label: 'Created in the last 30 days' });
+      list.push({ key: 'updated7', label: 'Updated in the last 7 days' });
+      if ((this.selectedSourceObject || '').toLowerCase().startsWith('ticket')) {
+        list.push({ key: 'open', label: 'Open tickets' });
+        list.push({ key: 'unsolved', label: 'Unsolved tickets' });
+        list.push({ key: 'highprio', label: 'High or urgent priority' });
+      }
+    }
+    return list;
+  }
+
+  get filterHelperMaxConditions(): number {
+    if (this.filterHelperMode === 'hubspot') return this.filterHelperJoin === 'OR' ? 5 : 6;
+    return 10;
+  }
+
+  get isFilterHelperOverLimit(): boolean {
+    if (this.filterHelperMode === 'hubspot' && this.filterHelperJoin === 'AND') {
+      // a "between" condition becomes two HubSpot filters
+      const n = this.filterConditions.reduce((sum, c) => sum + (c.operator === 'between' ? 2 : 1), 0);
+      return n > 6;
+    }
+    return this.filterConditions.length > this.filterHelperMaxConditions;
+  }
+
+  toggleFilterHelper(): void {
+    this.isFilterHelperOpen = !this.isFilterHelperOpen;
+    if (this.isFilterHelperOpen && this.filterConditions.length === 0) this.addFilterCondition(true);
+  }
+
+  resetFilterHelper(): void {
+    this.filterConditions = [];
+    this.filterHelperJoin = 'AND';
+    this.fhFieldsCache = null;
+  }
+
+  private newCondition(field: string): FilterCondition {
+    const c: FilterCondition = { field, operator: '', value: '', value2: '' };
+    c.operator = this.getFilterOperators(c)[0]?.value || '';
+    return c;
+  }
+
+  addFilterCondition(silent = false): void {
+    if (this.filterConditions.length >= this.filterHelperMaxConditions) {
+      if (!silent) this.toastr.info(`You can add up to ${this.filterHelperMaxConditions} conditions here.`, 'Filter helper');
+      return;
+    }
+    this.filterConditions.push(this.newCondition(this.filterHelperFields[0]?.name || ''));
+  }
+
+  removeFilterCondition(index: number): void {
+    this.filterConditions.splice(index, 1);
+  }
+
+  onFilterFieldChange(c: FilterCondition): void {
+    c.value = '';
+    c.value2 = '';
+    c.operator = this.getFilterOperators(c)[0]?.value || '';
+  }
+
+  onFilterOperatorChange(c: FilterCondition): void {
+    c.value = '';
+    c.value2 = '';
+  }
+
+  private isoDaysAgo(days: number): string {
+    const d = new Date();
+    d.setDate(d.getDate() - days);
+    const mm = String(d.getMonth() + 1).padStart(2, '0');
+    const dd = String(d.getDate()).padStart(2, '0');
+    return `${d.getFullYear()}-${mm}-${dd}`;
+  }
+
+  applyFilterPreset(key: string): void {
+    this.filterHelperJoin = 'AND';
+    const hub = this.filterHelperMode === 'hubspot';
+    const make = (field: string, op: string, value: string) => {
+      const c = this.newCondition(field);
+      c.operator = op;
+      c.value = value;
+      return c;
+    };
+    switch (key) {
+      case 'created30':
+        this.filterConditions = [make(hub ? 'createdate' : 'created_at', hub ? 'GTE' : '>=', this.isoDaysAgo(30))];
+        break;
+      case 'updated7':
+        this.filterConditions = [make(hub ? 'hs_lastmodifieddate' : 'updated_at', hub ? 'GTE' : '>=', this.isoDaysAgo(7))];
+        break;
+      case 'open':
+        this.filterConditions = [make('status', ':', 'open')];
+        break;
+      case 'unsolved':
+        this.filterConditions = [make('status', '<', 'solved')];
+        break;
+      case 'highprio':
+        this.filterConditions = [make('priority', '>', 'normal')];
+        break;
+    }
+  }
+
+  private getExistingQueryArray(key: 'properties' | 'fields'): any[] | null {
+    const clean = (this.customQuery || '').replace(/\/\*[\s\S]*?\*\//g, '').trim();
+    if (!clean.startsWith('{')) return null;
+    try {
+      const parsed = JSON.parse(clean);
+      return Array.isArray(parsed?.[key]) ? parsed[key] : null;
+    } catch {
+      return null;
+    }
+  }
+
+  private isConditionComplete(c: FilterCondition): boolean {
+    if (!c.field || !c.operator) return false;
+    if (!this.operatorNeedsValue(c.operator)) return true;
+    if (c.operator === 'between') return !!(c.value || '').trim() && !!(c.value2 || '').trim();
+    return (c.value ?? '').toString().trim() !== '';
+  }
+
+  // Zendesk search uses its own names for a few fields (created_at -> created, type -> ticket_type ...)
+  private zendeskSearchToken(name: string): string {
+    const map: Record<string, string> = {
+      created_at: 'created', updated_at: 'updated', solved_at: 'solved', due_at: 'due_date', last_login_at: 'last_login'
+    };
+    const lower = (name || '').toLowerCase();
+    if (map[lower]) return map[lower];
+    if (lower === 'type' && (this.selectedSourceObject || '').toLowerCase().startsWith('ticket')) return 'ticket_type';
+    return name;
+  }
+
+  private isDateOnly(v: string): boolean {
+    return /^\d{4}-\d{2}-\d{2}$/.test((v || '').trim());
+  }
+
+  private hubspotDateMs(v: string, edge: 'start' | 'end'): string {
+    const d = (v || '').trim();
+    if (!this.isDateOnly(d)) return d;
+    return String(Date.parse(`${d}T${edge === 'start' ? '00:00:00.000' : '23:59:59.999'}Z`));
+  }
+
+  private zendeskSearchTerms(c: FilterCondition): string[] {
+    const tok = this.zendeskSearchToken(c.field);
+    const q = (v: string) => {
+      const s = (v || '').toString().trim().replace(/"/g, '');
+      return /\s/.test(s) ? `"${s}"` : s;
+    };
+    switch (c.operator) {
+      case 'between': return [`${tok}>=${q(c.value)}`, `${tok}<=${q(c.value2)}`];
+      case '-:': return [`-${tok}:${q(c.value)}`];
+      case '*': return /\s/.test((c.value || '').trim()) ? [`${tok}:${q(c.value)}`] : [`${tok}:${q(c.value)}*`];
+      default: return [`${tok}${c.operator}${q(c.value)}`];
+    }
+  }
+
+  private hubspotFiltersFor(c: FilterCondition): any[] {
+    const kind = this.getFilterKind(c.field);
+    const p = c.field;
+    if (!this.operatorNeedsValue(c.operator)) return [{ propertyName: p, operator: c.operator }];
+    if (c.operator === 'IN' || c.operator === 'NOT_IN') {
+      return [{ propertyName: p, operator: c.operator, values: c.value.split(',').map((x) => x.trim()).filter((x) => x !== '') }];
+    }
+    if (kind === 'date') {
+      const v = c.value.trim();
+      switch (c.operator) {
+        case 'between':
+          return [
+            { propertyName: p, operator: 'GTE', value: this.hubspotDateMs(v, 'start') },
+            { propertyName: p, operator: 'LTE', value: this.hubspotDateMs(c.value2, 'end') }
+          ];
+        case 'EQ':
+          return [
+            { propertyName: p, operator: 'GTE', value: this.hubspotDateMs(v, 'start') },
+            { propertyName: p, operator: 'LTE', value: this.hubspotDateMs(v, 'end') }
+          ];
+        case 'GT': case 'LTE':
+          return [{ propertyName: p, operator: c.operator, value: this.hubspotDateMs(v, 'end') }];
+        default:
+          return [{ propertyName: p, operator: c.operator, value: this.hubspotDateMs(v, 'start') }];
+      }
+    }
+    if (c.operator === 'between') {
+      return [
+        { propertyName: p, operator: 'GTE', value: c.value.trim() },
+        { propertyName: p, operator: 'LTE', value: c.value2.trim() }
+      ];
+    }
+    return [{ propertyName: p, operator: c.operator, value: c.value.trim() }];
+  }
+
+  private zendeskCustomClause(c: FilterCondition): any {
+    const plain = ['name', 'external_id', 'created_at', 'updated_at'];
+    const key = plain.includes(c.field) || c.field.startsWith('custom_object_fields.') ? c.field : `custom_object_fields.${c.field}`;
+    const kind = this.getFilterKind(c.field);
+    const meta = this.filterBaseFields.find((f) => f.name === c.field);
+    const dateTime = (meta?.type || '').toLowerCase().includes('time') || /_at$/.test(c.field);
+    const conv = (v: string, edge: 'start' | 'end'): any => {
+      const raw = (v || '').toString().trim();
+      if (kind === 'number' && raw !== '' && !isNaN(Number(raw))) return Number(raw);
+      if (kind === 'boolean') return raw === 'true';
+      if (kind === 'date' && dateTime && this.isDateOnly(raw)) return `${raw}T${edge === 'start' ? '00:00:00' : '23:59:59'}Z`;
+      return raw;
+    };
+    if (c.operator === 'between' || (c.operator === '$eq' && kind === 'date' && dateTime)) {
+      const to = c.operator === 'between' ? c.value2 : c.value;
+      return { $and: [{ [key]: { $gte: conv(c.value, 'start') } }, { [key]: { $lte: conv(to, 'end') } }] };
+    }
+    const edge = c.operator === '$gt' || c.operator === '$lte' ? 'end' : 'start';
+    return { [key]: { [c.operator]: conv(c.value, edge) } };
+  }
+
+  get filterHelperPreview(): string {
+    const mode = this.filterHelperMode;
+    const conds = this.filterConditions.filter((c) => this.isConditionComplete(c));
+    if (!mode || conds.length === 0) return '';
+
+    if (mode === 'zendesk-search') {
+      let singular = (this.selectedSourceObject || '').toLowerCase();
+      if (singular.endsWith('s') && singular !== 'macros') singular = singular.slice(0, -1);
+      return [`type:${singular}`, ...conds.flatMap((c) => this.zendeskSearchTerms(c))].join(' ');
+    }
+
+    if (mode === 'zendesk-custom') {
+      const out: any = {};
+      const fields = this.getExistingQueryArray('fields');
+      if (fields) out.fields = fields;
+      out.filter = { [this.filterHelperJoin === 'OR' ? '$or' : '$and']: conds.map((c) => this.zendeskCustomClause(c)) };
+      return JSON.stringify(out, null, 2);
+    }
+
+    const out: any = {};
+    const props = this.getExistingQueryArray('properties');
+    if (props) out.properties = props;
+    out.filterGroups = this.filterHelperJoin === 'OR'
+      ? conds.map((c) => ({ filters: this.hubspotFiltersFor(c) }))
+      : [{ filters: conds.flatMap((c) => this.hubspotFiltersFor(c)) }];
+    return JSON.stringify(out, null, 2);
+  }
+
+  useFilterHelperQuery(): void {
+    if (this.isFilterHelperOverLimit) return;
+    const q = this.filterHelperPreview;
+    if (!q) {
+      this.toastr.info('Add at least one condition with a value first.', 'Filter helper');
+      return;
+    }
+    this.customQuery = q;
+    this.onQueryEdited();
+    this.monacoEditorInstance?.setValue(q);
+    this.isFilterHelperOpen = false;
+    this.toastr.success('Filter added to the editor. Click the Apply button to fetch the records.', 'Filter ready');
+  }
+
   buildDefaultQuery(entityName: string) {
     const crm = this.sourceCrmId.toLowerCase();
+    this.resetFilterHelper();
     this.isDefaultQuery = true;
 
     if (crm === 'zendesk') {
@@ -2311,7 +2834,7 @@ onReviewPanelDrag(event: MouseEvent): void {
   private resetMigrationTimeFilter(): void {
     this.migrationTimeFilter.startDate = '';
     this.migrationTimeFilter.endDate = '';
-    this.migrationTimeFilter.field = this.timeFilterFieldOptions[0]?.value || '';
+    this.migrationTimeFilter.field = this.timeFilterFieldOptions[0]?.value || ''; this.syncTimeFilterField();
     this.activeQuickRangePreset = null;
     this.dateRangeError = null;
     this.isMigrationFilterOpen = false;
@@ -2718,6 +3241,10 @@ onReviewPanelDrag(event: MouseEvent): void {
       'organization_id',
       'created',
       'updated',
+      'solved',
+      'due_date',
+      'ticket_type',
+      'last_login',
       'order_by',
       'sort'
     ];
@@ -2971,6 +3498,7 @@ onReviewPanelDrag(event: MouseEvent): void {
         next: ({ sourceData, targetData }) => {
           this.targetFields = this.normalizeFields(targetData.fields || []);
           this.allSourceFields = this.normalizeFields(sourceData.fields || []);
+          this.syncTimeFilterField();
           this.sourceFields = this.allSourceFields.filter(
             (field: FieldMeta) => this.isSourceFieldWritable(field) && !this.isSystemManagedField(field.name, this.sourceCrmId)
           );
@@ -3965,6 +4493,7 @@ onReviewPanelDrag(event: MouseEvent): void {
   failurePageSize = 50;
   readonly failurePageSizes = [25, 50, 100, 200];
   failureSearch = '';
+  /** Selected "Why records failed" group (error pattern). Filters server-side so ALL rows of that error match. */
   failureGroupKey = '';
   failureJobIdx: number | null = null;
   isLoadingFailures = false;
@@ -4011,6 +4540,7 @@ onReviewPanelDrag(event: MouseEvent): void {
   toggleRowSelection(row: any, checked: boolean): void {
     if (this.selectAllMatching) {
       if (checked) return;
+      // Un-ticking one row leaves "all matching" mode: keep the rest of this page selected.
       this.selectAllMatching = false;
       this.selectedFailed = new Set(this.failureRows.map((r) => this.rowKey(r)));
     }
@@ -5508,6 +6038,7 @@ onReviewPanelDrag(event: MouseEvent): void {
     this.canRetryFailed = false;
     void this.refreshRecoverableRuns();
     if (!payload.mode) {
+      // a brand-new run: Resume / Retry must never target the previous one
       this.currentRunId = null;
       this.forgetRun();
     }

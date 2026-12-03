@@ -1433,7 +1433,13 @@
         </div>
         }
 
-        <div class="d-flex justify-content-end mb-1">
+        <div class="d-flex justify-content-end align-items-center gap-3 mb-1">
+          @if (isFilterHelperCrm) {
+          <button type="button" class="btn btn-sm btn-outline-primary py-0 px-2" style="font-size: 0.75rem;"
+            (click)="toggleFilterHelper()" title="Not sure how to write a filter? Build it step by step.">
+            <i class="feather icon-help-circle"></i> Filter helper
+          </button>
+          }
           <button type="button" class="btn btn-sm btn-link text-muted p-0 text-decoration-none"
             style="font-size: 0.75rem;" (click)="toggleQueryEditorSize()"
             [title]="isQueryEditorExpanded ? 'Collapse editor' : 'Expand editor'">
@@ -1441,6 +1447,136 @@
             {{ isQueryEditorExpanded ? 'Collapse' : 'Expand' }}
           </button>
         </div>
+
+        @if (isFilterHelperCrm && isFilterHelperOpen) {
+        <div class="border rounded p-3 mb-2 bg-light animate__animated animate__fadeIn" style="font-size: 0.8rem;">
+          <div class="d-flex justify-content-between align-items-start mb-2">
+            <div>
+              <div class="fw-bold"><i class="feather icon-help-circle text-primary me-1"></i>Filter helper</div>
+              <div class="text-muted" style="font-size: 0.72rem;">
+                Pick a field, a condition and a value. The filter is written for you.
+              </div>
+            </div>
+            <button type="button" class="btn-close" aria-label="Close" (click)="toggleFilterHelper()"></button>
+          </div>
+
+          @if (filterHelperPresets.length) {
+          <div class="d-flex flex-wrap align-items-center gap-1 mb-2">
+            <span class="text-muted me-1" style="font-size: 0.72rem;">Quick start:</span>
+            @for (p of filterHelperPresets; track p.key) {
+            <button type="button" class="btn btn-sm btn-outline-secondary py-0 px-2" style="font-size: 0.72rem;"
+              (click)="applyFilterPreset(p.key)">{{ p.label }}</button>
+            }
+          </div>
+          }
+
+          @if (filterHelperAllowsOr && filterConditions.length > 1) {
+          <div class="d-flex align-items-center gap-3 mb-2">
+            <span class="text-muted" style="font-size: 0.72rem;">Records must match:</span>
+            <div class="form-check form-check-inline m-0">
+              <input class="form-check-input" type="radio" id="fhJoinAnd" name="fhJoin" value="AND"
+                [(ngModel)]="filterHelperJoin">
+              <label class="form-check-label" for="fhJoinAnd">All conditions (AND)</label>
+            </div>
+            <div class="form-check form-check-inline m-0">
+              <input class="form-check-input" type="radio" id="fhJoinOr" name="fhJoin" value="OR"
+                [(ngModel)]="filterHelperJoin">
+              <label class="form-check-label" for="fhJoinOr">Any condition (OR)</label>
+            </div>
+          </div>
+          }
+
+          @for (c of filterConditions; track $index) {
+          <div class="d-flex flex-wrap align-items-center gap-2 mb-2">
+            <select class="form-select form-select-sm" style="max-width: 230px;" [(ngModel)]="c.field"
+              (ngModelChange)="onFilterFieldChange(c)">
+              @for (f of filterHelperFields; track f.name) {
+              <option [value]="f.name">{{ f.label }} ({{ f.name }})</option>
+              }
+            </select>
+
+            <select class="form-select form-select-sm" style="max-width: 210px;" [(ngModel)]="c.operator"
+              (ngModelChange)="onFilterOperatorChange(c)">
+              @for (o of getFilterOperators(c); track o.value) {
+              <option [value]="o.value">{{ o.label }}</option>
+              }
+            </select>
+
+            @switch (getFilterInputType(c)) {
+              @case ('select') {
+              <select class="form-select form-select-sm" style="max-width: 180px;" [(ngModel)]="c.value">
+                <option value="">Select...</option>
+                @for (o of getFilterValueOptions(c); track o) {
+                <option [value]="o">{{ o }}</option>
+                }
+              </select>
+              }
+              @case ('date') {
+              <input type="date" class="form-control form-control-sm" style="max-width: 170px;" [(ngModel)]="c.value">
+              }
+              @case ('dateRange') {
+              <input type="date" class="form-control form-control-sm" style="max-width: 160px;" [(ngModel)]="c.value"
+                [max]="c.value2 || null" title="From">
+              <span class="text-muted">to</span>
+              <input type="date" class="form-control form-control-sm" style="max-width: 160px;" [(ngModel)]="c.value2"
+                [min]="c.value || null" title="To">
+              }
+              @case ('number') {
+              <input type="number" class="form-control form-control-sm" style="max-width: 150px;" [(ngModel)]="c.value">
+              }
+              @case ('numberRange') {
+              <input type="number" class="form-control form-control-sm" style="max-width: 120px;" [(ngModel)]="c.value" placeholder="From">
+              <span class="text-muted">to</span>
+              <input type="number" class="form-control form-control-sm" style="max-width: 120px;" [(ngModel)]="c.value2" placeholder="To">
+              }
+              @case ('text') {
+              <input type="text" class="form-control form-control-sm" style="max-width: 220px;"
+                [placeholder]="getFilterPlaceholder(c)" [(ngModel)]="c.value">
+              }
+            }
+
+            <button type="button" class="btn btn-sm btn-link text-danger p-0" title="Remove this condition"
+              (click)="removeFilterCondition($index)">
+              <i class="feather icon-x"></i>
+            </button>
+          </div>
+          }
+
+          <button type="button" class="btn btn-sm btn-outline-primary py-0 px-2 mb-2" style="font-size: 0.75rem;"
+            (click)="addFilterCondition()">
+            <i class="feather icon-plus"></i> Add condition
+          </button>
+
+          @if (isFilterHelperOverLimit) {
+          <div class="text-danger mb-2" style="font-size: 0.72rem;">
+            <i class="feather icon-alert-triangle"></i>
+            Too many conditions for this setting. Remove some (the limit is {{ filterHelperMaxConditions }}).
+          </div>
+          }
+
+          @if (filterHelperPreview) {
+          <div class="mb-2">
+            <div class="text-muted" style="font-size: 0.72rem;">Filter that will be added to the editor:</div>
+            <pre class="bg-white border rounded p-2 mb-0"
+              style="font-size: 0.72rem; max-height: 140px; overflow: auto; white-space: pre-wrap;">{{ filterHelperPreview }}</pre>
+          </div>
+          }
+
+          <ul class="text-muted ps-3 mb-2" style="font-size: 0.72rem;">
+            @for (tip of filterHelperTips; track tip) {
+            <li>{{ tip }}</li>
+            }
+          </ul>
+
+          <div class="d-flex justify-content-end gap-2">
+            <button type="button" class="btn btn-sm btn-light border" (click)="toggleFilterHelper()">Cancel</button>
+            <button type="button" class="btn btn-sm btn-primary" [disabled]="!filterHelperPreview || isFilterHelperOverLimit"
+              (click)="useFilterHelperQuery()">
+              Use this filter
+            </button>
+          </div>
+        </div>
+        }
 
         <div class="border rounded shadow-sm"
           [style.border-color]="queryError ? '#dc3545' : 'var(--line)'"
@@ -1632,7 +1768,7 @@
                 <div class="d-flex align-items-center gap-2">
                   <label class="small text-muted text-nowrap mb-0">Field</label>
                   <select class="form-select form-select-sm border-secondary-subtle shadow-sm"
-                    [(ngModel)]="migrationTimeFilter.field" (change)="triggerLivePreview()">
+                    [(ngModel)]="migrationTimeFilter.field" (change)="onTimeFilterFieldChange()">
                     @for (opt of timeFilterFieldOptions; track opt.value) {
                     <option [value]="opt.value">{{ opt.label }}</option>
                     }

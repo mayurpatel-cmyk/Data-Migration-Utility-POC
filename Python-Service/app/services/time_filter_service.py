@@ -38,6 +38,13 @@ DEFAULT_HUBSPOT_DATE_FIELD = "hs_lastmodifieddate"  # HubSpot property name
 
 _DATE_FMT = "%Y-%m-%d"
 
+# Zendesk search date keywords (tickets: updated/created/solved/due_date, users: last_login)
+_ZENDESK_SEARCH_DATE_TOKENS = {"updated", "created", "solved", "due_date", "last_login"}
+_ZENDESK_DATE_ALIASES = {
+    "updated_at": "updated", "created_at": "created", "solved_at": "solved",
+    "due_at": "due_date", "last_login_at": "last_login",
+}
+
 
 class TimeFilterError(ValueError):
     """Raised when a migrationTimeFilter payload is present but malformed
@@ -200,6 +207,13 @@ def build_zendesk_time_clause(time_filter: Optional[dict]) -> str:
     if not parsed:
         return ""
     field, start_dt, end_dt = parsed
+    # The field is written straight into the search text, so only real Zendesk date keywords are accepted.
+    field = _ZENDESK_DATE_ALIASES.get(field.lower(), field.lower())
+    if field not in _ZENDESK_SEARCH_DATE_TOKENS:
+        raise TimeFilterError(
+            f"'{field}' can't be used as a Zendesk date filter. Choose one of: "
+            f"{', '.join(sorted(_ZENDESK_SEARCH_DATE_TOKENS))}."
+        )
     start_lit = start_dt.strftime("%Y-%m-%d")
     end_lit = end_dt.strftime("%Y-%m-%d")
     return f"{field}>={start_lit} {field}<={end_lit}"
@@ -237,10 +251,15 @@ def build_hubspot_time_filters(time_filter: Optional[dict]) -> List[dict]:
     filterGroup (HubSpot ORs across groups, ANDs within one) -- adding a new
     standalone group would OR the date range with everything else instead of
     intersecting it."""
-    parsed = _parse_date_range(time_filter, DEFAULT_HUBSPOT_DATE_FIELD)
+    # HubSpot "date" (not date-time) properties only hold midnight-UTC values, so for those the caller's
+    # UTC offset must not shift the boundary, and the range ends at midnight of the last day (inclusive).
+    date_only = str((time_filter or {}).get("fieldType") or "").lower() == "date"
+    parsed = _parse_date_range(time_filter, DEFAULT_HUBSPOT_DATE_FIELD, apply_offset=not date_only)
     if not parsed:
         return []
     field, start_dt, end_dt = parsed
+    if date_only:
+        end_dt = end_dt.replace(hour=0, minute=0, second=0)
     return [
         {"propertyName": field, "operator": "GTE", "value": _epoch_millis(start_dt)},
         {"propertyName": field, "operator": "LTE", "value": _epoch_millis(end_dt)},
