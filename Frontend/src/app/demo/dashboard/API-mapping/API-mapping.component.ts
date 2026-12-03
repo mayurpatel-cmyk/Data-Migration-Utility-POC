@@ -1213,7 +1213,12 @@ private getFilterSuffix(): string {
 
 get isEligibleForTimeFilter(): boolean {
   const crm = this.sourceSystem?.toLowerCase();
-  return crm === 'salesforce' || crm === 'zoho' || crm === 'zendesk' || crm === 'hubspot';
+  return crm === 'salesforce' || crm === 'zoho' || crm === 'hubspot';
+}
+
+/** Zendesk shows the Filter helper in the Field Mapping header, where the other CRMs show the Migration Filter. */
+get isFilterHelperInMappingHeader(): boolean {
+  return (this.sourceCrmId || '').toLowerCase() === 'zendesk' && this.isFilterHelperCrm;
 }
 
   onQueryEdited() {
@@ -1846,6 +1851,7 @@ toggleProfileDropdown(event: Event): void {
   this.isHistoryDropdownOpen = false;
   this.isProfileDropdownOpen = false;
   this.isMigrationFilterOpen = false;
+  if (this.isFilterHelperInMappingHeader) this.isFilterHelperOpen = false;
 }
 
 toggleMigrationFilterDropdown(event: Event) {
@@ -1937,6 +1943,7 @@ onReviewPanelDrag(event: MouseEvent): void {
   // FILTER HELPER (Zendesk + HubSpot)
   // ==========================================================
   isFilterHelperOpen = false;
+  filterHelperApplied = false;
   filterHelperJoin: 'AND' | 'OR' = 'AND';
   filterConditions: FilterCondition[] = [];
   private fhFieldsCache: { key: any; mode: string | null; list: { name: string; label: string }[] } | null = null;
@@ -2169,7 +2176,48 @@ onReviewPanelDrag(event: MouseEvent): void {
     if (this.isFilterHelperOpen && this.filterConditions.length === 0) this.addFilterCondition(true);
   }
 
+  toggleFilterHelperDropdown(event: Event): void {
+    event.stopPropagation();
+    const wasOpen = this.isFilterHelperOpen;
+    this.closeAllDropdowns();
+    this.isFilterHelperOpen = !wasOpen;
+    if (this.isFilterHelperOpen && this.filterConditions.length === 0) this.addFilterCondition(true);
+  }
+
+  clearFilterHelper(): void {
+    const wasApplied = this.filterHelperApplied;
+    this.resetFilterHelper();
+    if (wasApplied && this.selectedSourceObject) {
+      this.buildDefaultQuery(this.selectedSourceObject);
+      this.onQueryEdited();
+      this.monacoEditorInstance?.setValue(this.customQuery);
+      this.applyFilter();
+    }
+    this.addFilterCondition(true);
+  }
+
+  private get filterHelperCompleteConditions(): FilterCondition[] {
+    return this.filterConditions.filter((c) => this.isConditionComplete(c));
+  }
+
+  get hasFilterHelperConditions(): boolean {
+    return this.filterHelperCompleteConditions.length > 0;
+  }
+
+  get filterHelperSummary(): string {
+    const conds = this.filterHelperCompleteConditions;
+    if (conds.length === 0) return 'No Filter';
+    if (conds.length > 1) return `${conds.length} conditions`;
+    const c = conds[0];
+    const field = this.filterHelperFields.find((f) => f.name === c.field)?.label || c.field;
+    const op = this.getFilterOperators(c).find((o) => o.value === c.operator)?.label || c.operator;
+    const value = c.value2 ? `${c.value} – ${c.value2}` : c.value;
+    const text = [field, op, value].filter((x) => !!x).join(' ');
+    return text.length > 40 ? `${text.slice(0, 39)}…` : text;
+  }
+
   resetFilterHelper(): void {
+    this.filterHelperApplied = false;
     this.filterConditions = [];
     this.filterHelperJoin = 'AND';
     this.fhFieldsCache = null;
@@ -2387,6 +2435,7 @@ onReviewPanelDrag(event: MouseEvent): void {
     this.customQuery = q;
     this.onQueryEdited();
     this.monacoEditorInstance?.setValue(q);
+    this.filterHelperApplied = true;
     this.isFilterHelperOpen = false;
     this.toastr.success('Filter added to the editor. Click the Apply button to fetch the records.', 'Filter ready');
   }
