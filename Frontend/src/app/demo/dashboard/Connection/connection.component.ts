@@ -55,18 +55,15 @@ export class ConnectionComponent implements OnInit, OnDestroy {
   isSourceConnecting: boolean = false;
   isTargetConnecting: boolean = false;
 
-  // True when this side's saved login is dead: shown as "session expired" + login button, never "Connected".
   sourceSessionExpired: boolean = false;
   targetSessionExpired: boolean = false;
 
   private expiredToastShown = false;
-  // CRM the user had on a side when the api-mapping page bounced them here (so we can offer "Login" again).
   private forcedExpired: Partial<Record<'source' | 'target', string>> = {};
 
   ngOnInit() {
     this.isPageLoading = true;
 
-    // Sides the API-mapping page told us have an expired session (consumed once, so a refresh won't repeat it).
     const expiredSides: Array<'source' | 'target'> = [...(history.state?.expiredSides || [])];
     if (expiredSides.length) {
       expiredSides.forEach((side) => {
@@ -76,7 +73,7 @@ export class ConnectionComponent implements OnInit, OnDestroy {
       history.replaceState({ ...history.state, expiredSides: undefined }, '');
       this.showExpiredToast();
     }
-    let alreadyCleared = false; // only wipe the expired sides on the first emission, not on every query-param change
+    let alreadyCleared = false; 
 
     this.authSubscription = this.route.queryParams.pipe(
       switchMap(params => {
@@ -150,8 +147,6 @@ export class ConnectionComponent implements OnInit, OnDestroy {
 
       const url = this.applyConnectionDetails(side, conn);
 
-      // Expired token => NOT "Connected". Keep the CRM selected (so the Login button is right there),
-      // clear the connected state + URL, and remember to purge the dead row from the server.
       if (isConnectionExpired(conn)) {
         expiredRows.push(conn);
         if (side === 'source') {
@@ -175,7 +170,6 @@ export class ConnectionComponent implements OnInit, OnDestroy {
       }
     });
 
-    // api-mapping told us this side expired and we already deleted its row: still show "log in again" for that CRM.
     if (!nextSelectedSource && this.forcedExpired.source) {
       nextSelectedSource = this.forcedExpired.source;
       nextSourceExpired = true;

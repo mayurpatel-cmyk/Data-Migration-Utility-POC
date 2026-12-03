@@ -32,15 +32,11 @@ from app.services.id_mapping_service import IdMappingService
 TOKEN_RE = re.compile(r"\{\{\s*MIGRATED\s*:\s*([A-Za-z][A-Za-z0-9_]*)\s*\}\}", re.IGNORECASE)
 _TRAILING_LIMIT_RE = re.compile(r"(?is)\s+limit\s+(\d+)\s*$")
 _SAFE_ID_RE = re.compile(r"^[A-Za-z0-9_\-]{1,64}$")
-# Salesforce only: IdMappingService._normalize_id() stores every Id of 15+ chars truncated to 15 characters.
-# SOQL accepts 15-char Ids in an IN list, but Zoho's 18-19 digit Ids would be truncated to a prefix that COQL
-# can never match (and two Zoho Ids can even collapse into one key). Re-enable "zoho" here only after the map
-# stores full Ids for non-Salesforce CRMs.
+
 SQL_STYLE_CRMS = {"salesforce"}
 DEFAULT_CHUNK_SIZE = 200  # max quoted Ids per statement (ALL parents combined); stays well under the ~8 KB GET URL limit
 MIN_CHUNK_SIZE = 25       # floor per parent when several parents share one statement
 MAX_SCOPE_QUERIES = 100   # safety cap on the number of statements one scoped query may expand into
-# NOT IN over a chunked list is wrong (each chunk would return everything outside just that chunk).
 _NOT_IN_RE = re.compile(r"(?is)\bnot\s+(?:[A-Za-z_][\w.]*\s+)?in\s*\(\s*\{\{\s*MIGRATED")
 
 
@@ -149,7 +145,7 @@ class ParentScopeService:
 
         records: List[dict] = []
         used: List[str] = []
-        seen_ids = set()  # the same child can match several chunk combinations (OR conditions): keep it once
+        seen_ids = set()  
         for q in queries:
             remaining = None if limit is None else limit - len(records)
             if remaining is not None and remaining <= 0:

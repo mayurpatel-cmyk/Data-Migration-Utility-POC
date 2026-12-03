@@ -239,7 +239,6 @@ export class ApiMappingComponent implements OnInit, OnDestroy {
     'iscustomerportal'     // "Customer Portal Account"
   ]);
 
-  // Extra system-managed (read-only / auto-populated) fields per CRM, on top of the common list above.
   private readonly SYSTEM_MANAGED_FIELDS_BY_CRM: Record<string, Set<string>> = {
     salesforce: new Set<string>([
       'lastvieweddate', 'lastreferenceddate', 'lastactivitydate', 'lastcurequestdate',
@@ -390,7 +389,7 @@ isProfileDropdownOpen = false;
   batchSize: number = 5000;
   migrationQueue: any[] = [];
 
-  // Files & Attachments (Salesforce -> Salesforce only)
+  // Files & Attachments
   migrateAttachments = false;
   migrateFiles = false;
   pendingFileMigrationBudget: FileMigrationBudget | null = null;
@@ -481,7 +480,7 @@ get fileMigrationNotes(): string[] {
 
   // --- EXPANDABLE QUERY EDITOR ---
   isQueryEditorExpanded = false;
-  queryEditorHeight = 120; // px; also changes when the user drags the resize handle
+  queryEditorHeight = 120;
 
   async loadMigratedParents(): Promise<void> {
     try {
@@ -500,7 +499,7 @@ get fileMigrationNotes(): string[] {
   buildScopeSuggestions(): void {
     this.scopeSuggestions = [];
     const crm = (this.sourceCrmId || '').toLowerCase();
-    if (crm !== 'salesforce' || !this.selectedSourceObject) return; // Zoho excluded: the Id map stores truncated Ids
+    if (crm !== 'salesforce' || !this.selectedSourceObject) return;
 
     const fields = this.allSourceFields.length > 0 ? this.allSourceFields : this.sourceFields;
     const cols = ['Id', ...fields
@@ -2730,7 +2729,6 @@ onReviewPanelDrag(event: MouseEvent): void {
       const token = tokenMatch[0];
       const start = tokenMatch.index;
 
-      // bare quoted phrase, optionally negated: "foo bar" / -"foo bar"
       if (raw[start] === '"' || (raw[start] === '-' && raw[start + 1] === '"')) continue;
 
       const fieldMatch = token.match(/^(-)?([a-zA-Z0-9_]+)[:<>]/);
@@ -2835,7 +2833,6 @@ onReviewPanelDrag(event: MouseEvent): void {
       'number', 'currency', 'double', 'int', 'integer', 'percent', 'long', 'bigint', 'decimal', 'float'
     ]);
 
-    // Skip until describe metadata has loaded, otherwise every field would be flagged invalid.
     if (this.allSourceFields.length > 0) {
       let match: RegExpExecArray | null;
 
@@ -3602,7 +3599,6 @@ onReviewPanelDrag(event: MouseEvent): void {
     };
   }
 
-  // ---------------- validation stream: parse off-zone, coalesce, render ~4x/sec ----------------
   private emptyValidationBuffer(): ValidationFrameBuffer {
     return { dirty: false, terminal: false, logs: [] };
   }
@@ -3969,7 +3965,6 @@ onReviewPanelDrag(event: MouseEvent): void {
   failurePageSize = 50;
   readonly failurePageSizes = [25, 50, 100, 200];
   failureSearch = '';
-  /** Selected "Why records failed" group (error pattern). Filters server-side so ALL rows of that error match. */
   failureGroupKey = '';
   failureJobIdx: number | null = null;
   isLoadingFailures = false;
@@ -4016,7 +4011,6 @@ onReviewPanelDrag(event: MouseEvent): void {
   toggleRowSelection(row: any, checked: boolean): void {
     if (this.selectAllMatching) {
       if (checked) return;
-      // Un-ticking one row leaves "all matching" mode: keep the rest of this page selected.
       this.selectAllMatching = false;
       this.selectedFailed = new Set(this.failureRows.map((r) => this.rowKey(r)));
     }
@@ -4097,7 +4091,6 @@ onReviewPanelDrag(event: MouseEvent): void {
   }
 
   recoveryView: 'cards' | 'table' = 'cards';
-  /** Collapses the progress/steps block so the failed-records list gets the space. */
   recoverySummaryCollapsed = false;
   bulkField = '';
   bulkValue = '';
@@ -5515,7 +5508,6 @@ onReviewPanelDrag(event: MouseEvent): void {
     this.canRetryFailed = false;
     void this.refreshRecoverableRuns();
     if (!payload.mode) {
-      // a brand-new run: Resume / Retry must never target the previous one
       this.currentRunId = null;
       this.forgetRun();
     }
@@ -5690,7 +5682,6 @@ onReviewPanelDrag(event: MouseEvent): void {
         if (data.errorData) this.errorData = data.errorData;
         if (data.skippedData) this.skippedData = data.skippedData;
 
-        // Failed records / stop details open in the recovery panel (loaded from the server, paged)
         if (data.runId && data.status === 'Finished' && (data.errorData?.length || 0) > 0) {
           void this.openRunRecovery(data.runId);
         }

@@ -1093,7 +1093,6 @@ export class DefaultComponent implements OnInit, OnDestroy {
   }
 
   onReviewHeaderClick(): void {
-    // A drag on the minimized pill must not count as a click that restores it.
     if (this.reviewPanelMinimized && !this.reviewPanelMoved) this.restoreReviewPanel();
   }
 
@@ -1128,7 +1127,6 @@ export class DefaultComponent implements OnInit, OnDestroy {
     this.reviewPanelTop = Math.min(Math.max(event.clientY - this.reviewPanelDragOffset.y, 0), window.innerHeight - margin);
   }
 
-  // Runs the drag outside Angular's zone (one change-detection pass per animation frame instead of per mousemove).
   private beginReviewDrag(onMove: (e: MouseEvent) => void, onEnd: () => void): void {
     this.stopReviewDrag?.();
     this.zone.runOutsideAngular(() => {
@@ -1206,9 +1204,6 @@ export class DefaultComponent implements OnInit, OnDestroy {
     this.cdr.detectChanges();
   }
 
-  // Cancel: remove this field from mapping entirely (mirrors the API mapping screen's removeMapping action).
-  // CSV columns can't be deleted from the grid, so "removing" a mapping here means marking it ignored so it's
-  // excluded from the migration and skipped by Auto-Map, the same as the "-- Ignore this column --" option.
   removeMapping(mapping: MappingMeta) {
     mapping.isActive = false;
     mapping.sfField = '';
@@ -1369,7 +1364,6 @@ export class DefaultComponent implements OnInit, OnDestroy {
     const queued = this.migrationQueue.length;
     const mappedNow = this.getConfirmedCount(this.mappings);
 
-    // Only interrupt the user when leaving would discard work in this page.
     if (queued > 0 || mappedNow > 0) {
       const details: string[] = [];
       if (queued > 0) details.push(`${queued} queued object${queued === 1 ? '' : 's'}`);
