@@ -371,7 +371,23 @@ isProfileDropdownOpen = false;
   scopeSuggestions: { field: string; parent: string; count: number; query: string }[] = [];
   private migratedParents: Record<string, number> = {};
   scopeJoin: 'AND' | 'OR' = 'AND';          // how several selected parent chips combine
-  private scopeSelectClause = '';           // 'SELECT <cols> FROM <object>' used when chips build the query
+  private scopeSelectClause = '';           // 'SELECT <cols> FROM <object>' used when chips build the query (Salesforce)
+
+  /** Zendesk search fields that can be scoped to migrated parents, per standard object. */
+  private readonly zdScopeKeys: Record<string, string[]> = {
+    tickets: ['requester_id', 'submitter_id', 'assignee_id', 'organization_id', 'group_id'],
+    users: ['organization_id'],
+  };
+  /** The Id map is stored under the migrated job's TARGET object, so Zendesk parents are also counted under these names. */
+  private readonly zdParentAliases: Record<string, string[]> = {
+    organizations: ['Account'],
+    users: ['Contact', 'User'],
+    tickets: ['Case'],
+  };
+
+  get isZendeskScope(): boolean {
+    return (this.sourceCrmId || '').toLowerCase() === 'zendesk';
+  }
   isDefaultQuery: boolean = true;
   queryError: string | null = null;
   isPreviewLoading = false;
@@ -511,9 +527,34 @@ get fileMigrationNotes(): string[] {
   buildScopeSuggestions(): void {
     this.scopeSuggestions = [];
     const crm = (this.sourceCrmId || '').toLowerCase();
-    if (crm !== 'salesforce' || !this.selectedSourceObject) return; // Zoho excluded: the Id map stores truncated Ids
+    // Zoho excluded: the Id map stores truncated Ids
+    if (!this.selectedSourceObject || (crm !== 'salesforce' && crm !== 'zendesk')) return;
 
     const fields = this.allSourceFields.length > 0 ? this.allSourceFields : this.sourceFields;
+
+    if (crm === 'zendesk') {
+      // Zendesk search syntax (standard objects only): <field>:{{MIGRATED:<parent>}}
+      if (!this.isStandardZendeskObject(this.selectedSourceObject)) return;
+      const raw = this.selectedSourceObject.toLowerCase();
+      const allowed = this.zdScopeKeys[raw.endsWith('s') ? raw : `${raw}s`] || [];
+      this.scopeSelectClause = '';
+
+      const seenZd = new Set<string>();
+      for (const f of fields) {
+        if (!allowed.includes(f.name)) continue;
+        for (const parent of (f.referenceTo || [])) {
+          const count = [parent, ...(this.zdParentAliases[parent.toLowerCase()] || [])]
+            .reduce((n, k) => n + (this.migratedParents[k] || 0), 0);
+          const key = `${f.name}|${parent}`;
+          if (count > 0 && !seenZd.has(key)) {
+            seenZd.add(key);
+            this.scopeSuggestions.push({ field: f.name, parent, count, query: `${f.name}:{{MIGRATED:${parent}}}` });
+          }
+        }
+      }
+      return;
+    }
+
     const cols = ['Id', ...fields
       .filter((f) => f.name !== 'Id' && !f.name.startsWith('System'))
       .slice(0, 15)
@@ -538,12 +579,14 @@ get fileMigrationNotes(): string[] {
   }
 
   private scopeCondition(s: { field: string; parent: string }): string {
-    return `${s.field} IN ({{MIGRATED:${s.parent}}})`;
+    return this.isZendeskScope ? `${s.field}:{{MIGRATED:${s.parent}}}` : `${s.field} IN ({{MIGRATED:${s.parent}}})`;
   }
 
   isScopeActive(s: { field: string; parent: string }): boolean {
     const esc = (v: string) => v.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
-    const re = new RegExp(String.raw`\b${esc(s.field)}\s+IN\s*\(\s*\{\{\s*MIGRATED\s*:\s*${esc(s.parent)}\s*\}\}\s*\)`, 'i');
+    const re = this.isZendeskScope
+      ? new RegExp(String.raw`\b${esc(s.field)}\s*:\s*\{\{\s*MIGRATED\s*:\s*${esc(s.parent)}\s*\}\}`, 'i')
+      : new RegExp(String.raw`\b${esc(s.field)}\s+IN\s*\(\s*\{\{\s*MIGRATED\s*:\s*${esc(s.parent)}\s*\}\}\s*\)`, 'i');
     return re.test(this.customQuery || '');
   }
 
@@ -565,9 +608,19 @@ get fileMigrationNotes(): string[] {
   }
 
   private applyScopeSelection(selected: { field: string; parent: string }[]): void {
-    const q = selected.length
-      ? `${this.scopeSelectClause} WHERE ${selected.map((x) => this.scopeCondition(x)).join(` ${this.scopeJoin} `)}`
-      : this.scopeSelectClause;
+    let q: string;
+    if (this.isZendeskScope) {
+      // keep whatever else the user typed (status:open ...), replace only the scope terms
+      const base = (this.customQuery || '')
+        .replace(/-?\w+\s*:\s*\{\{\s*MIGRATED\s*:\s*\w+\s*\}\}/gi, ' ')
+        .replace(/\s+/g, ' ')
+        .trim();
+      q = [base, ...selected.map((x) => this.scopeCondition(x))].filter(Boolean).join(' ');
+    } else {
+      q = selected.length
+        ? `${this.scopeSelectClause} WHERE ${selected.map((x) => this.scopeCondition(x)).join(` ${this.scopeJoin} `)}`
+        : this.scopeSelectClause;
+    }
     this.customQuery = q;
     this.isDefaultQuery = false;
     this.monacoEditorInstance?.setValue(q);

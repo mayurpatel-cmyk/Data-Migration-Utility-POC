@@ -138,6 +138,15 @@ async def _resolve_live_credentials(websocket, user_id, pairs, failed_status: st
     return creds
 
 
+def _defer_foreign_references(mappings: list, source_crm: str) -> list:
+    """Reference values coming from another CRM (Zendesk / Zoho / HubSpot) are that CRM's ids, not Salesforce Ids.
+    They are swapped for the new Ids by the id map when the job runs, so validation must not format-check them.
+    CSV and Salesforce sources keep the strict check (their values are expected to be real Salesforce Ids)."""
+    if (source_crm or "").lower() in ("salesforce", "csv", ""):
+        return mappings
+    return [dict(m, deferReferenceCheck=True) if m.get("type") == "reference" else m for m in mappings]
+
+
 def get_db_path(session_id: str):
     session_id = _require_valid_session_id(session_id)
     crm_folder, obj_folder = _parse_session_id(session_id)
@@ -1130,7 +1139,7 @@ async def websocket_validate_stream(websocket: WebSocket):
 
             fixed_records = payload.get("fixedRecords", [])
             query = payload.get("query", "").strip()
-            mappings = payload.get("mappings", [])
+            mappings = _defer_foreign_references(payload.get("mappings", []), _parse_session_id(session_id)[0])
             dedupe_key = payload.get("dedupeKey", "")
             sf_rules = payload.get("sfRules", {})
             target_crm = payload.get("targetCrmId", "salesforce").lower()
@@ -1205,7 +1214,7 @@ async def websocket_validate_stream(websocket: WebSocket):
         target_crm = payload.get("targetCrmId", "salesforce").lower()
         obj_name = payload.get("objectName", "")
         query = payload.get("query", "").strip()
-        mappings = payload.get("mappings", [])
+        mappings = _defer_foreign_references(payload.get("mappings", []), source_crm)
         dedupe_key = payload.get("dedupeKey", "")
         sf_rules = payload.get("sfRules", {})
         time_filter = payload.get("migrationTimeFilter")

@@ -305,6 +305,12 @@ class SalesforceValidator:
                 valid_mask &= ~is_invalid
 
             elif sf_type in ['id', 'reference']:
+                # The value is not a Salesforce Id yet when (a) the source is another CRM whose parent ids are swapped for
+                # the new Salesforce Ids at migration time (deferReferenceCheck), or (b) the parent is matched by an
+                # external-id / business key instead of the Id (relationalExtIdField). Format check does not apply.
+                _rel_key = str(mapping.get('relationalExtIdField') or '').strip().lower()
+                if mapping.get('deferReferenceCheck') or (_rel_key and _rel_key != 'id'):
+                    continue
                 df.loc[~is_empty, csv_col] = df.loc[~is_empty, csv_col].astype(str).str.strip()
                 is_invalid_id = ~(df[csv_col].astype(str).str.len().isin([15, 18]) & df[csv_col].astype(str).str.isalnum()) & ~is_empty
 

@@ -1448,7 +1448,7 @@
             </span>
             <span class="fw-bold" style="color: #0a58ca;">Linked to already-migrated objects</span>
             <span class="text-muted">Click one or more to scope this query to records whose parents were already migrated (no Ids needed)</span>
-            @if (scopeSuggestions.length > 1) {
+            @if (scopeSuggestions.length > 1 && !isZendeskScope) {
             <span class="ms-auto d-inline-flex align-items-center gap-1" style="font-size: 0.72rem;">
               <span class="text-muted">Match</span>
               <span class="btn-group btn-group-sm" role="group" aria-label="Match mode">
@@ -1467,7 +1467,7 @@
           <div class="d-flex flex-wrap gap-2">
             @for (s of scopeSuggestions; track s.field + s.parent) {
             <button type="button" class="d-inline-flex align-items-center gap-2 rounded-3 text-start"
-              [title]="isScopeActive(s) ? 'Selected - click to remove from the query' : 'Click to add: ' + s.field + ' IN ({{MIGRATED:' + s.parent + '}})'" (click)="useScopeSuggestion(s)"
+              [title]="isScopeActive(s) ? 'Selected - click to remove from the query' : (isZendeskScope ? 'Click to add: ' + s.field + ':{{MIGRATED:' + s.parent + '}}' : 'Click to add: ' + s.field + ' IN ({{MIGRATED:' + s.parent + '}})')" (click)="useScopeSuggestion(s)"
               [ngStyle]="{
                 'background': isScopeActive(s) ? '#0d6efd' : '#ffffff',
                 'color': isScopeActive(s) ? '#ffffff' : '#212529',
