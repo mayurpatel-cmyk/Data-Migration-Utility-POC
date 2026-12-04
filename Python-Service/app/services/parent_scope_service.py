@@ -19,8 +19,10 @@ ZENDESK (search syntax) source  -- tickets and users
     (requester:1 requester:2 ... = "any of these"), chunked to stay under the search query length limit.
     Every returned row is then checked client-side against the exact field value, because Zendesk's
     `organization:` keyword matches the requester's organizations, not ticket.organization_id.
-    Fields without a search keyword (e.g. problem_id, custom_field_<id>) are scoped client-side only, which
-    means the rest of the query decides how much is downloaded.
+    When several scoped fields are used, only the one with the fewest Ids is sent as a search keyword; the others
+    are enforced client-side. Fields without a search keyword (e.g. problem_id, custom_field_<id>), or a field with
+    more Ids than MAX_SCOPE_QUERIES statements can carry, are scoped client-side only, so the rest of the query
+    (status:, created>, the date filter) decides how much is downloaded.
 
     <Object> may be the Zendesk name (organizations, users, tickets) or the name the Id map was stored under
     (the job's TARGET object, e.g. Account / Contact). Zendesk names are resolved through
@@ -65,7 +67,6 @@ ZENDESK_SEARCH_KEYWORDS: Dict[str, Dict[str, str]] = {
     "users": {"organization_id": "organization"},
 }
 
-# The Id map is stored under the migrated job's TARGET object name. Zendesk parent -> names it is commonly stored under.
 ZENDESK_PARENT_ALIASES: Dict[str, List[str]] = {
     "organizations": ["Account"],
     "users": ["Contact", "User"],
@@ -98,6 +99,12 @@ class ZendeskScopePlan:
         if not isinstance(row, dict):
             return False
         return all(str(row.get(field)) in ids for field, ids in self.filters)
+
+    def failed_fields(self, row: Any) -> List[str]:
+        """Scoped fields whose value on this row is not a migrated parent (for diagnostics)."""
+        if not isinstance(row, dict):
+            return ["<row>"]
+        return [field for field, ids in self.filters if str(row.get(field)) not in ids]
 
 
 def record_id(row: Any) -> Optional[str]:
@@ -234,43 +241,31 @@ class ParentScopeService:
         if not searchable:
             return ZendeskScopePlan([skeleton], filters, counts, searchable=False)
 
-        per_term_budget = (max_query_chars - len(skeleton) - 1) // len(searchable)
-        chunks_by_term: Dict[Tuple[str, str], List[str]] = {}
-        for term in searchable:
-            kw = keywords[term[0]]
-            chunks: List[List[str]] = []
-            cur: List[str] = []
-            used = 0
-            for i in ids_by_term[term]:
-                piece = f"{kw}:{i}"
-                cost = len(piece) + 1
-                if cost > per_term_budget:
-                    raise ParentScopeError(
-                        "The query is too long to add migrated Ids to (Zendesk limits the search string). Shorten it."
-                    )
-                if cur and (used + cost > per_term_budget or len(cur) >= ZD_MAX_TERMS_PER_STATEMENT // len(searchable)):
-                    chunks.append(cur)
-                    cur, used = [], 0
-                cur.append(piece)
-                used += cost
-            if cur:
+        term = min(searchable, key=lambda t: len(ids_by_term[t]))
+        kw = keywords[term[0]]
+        budget = max_query_chars - len(skeleton) - 1
+        chunks: List[List[str]] = []
+        cur: List[str] = []
+        used = 0
+        for i in ids_by_term[term]:
+            piece = f"{kw}:{i}"
+            cost = len(piece) + 1
+            if cost > budget:
+                raise ParentScopeError(
+                    "The query is too long to add migrated Ids to (Zendesk limits the search string). Shorten it."
+                )
+            if cur and (used + cost > budget or len(cur) >= ZD_MAX_TERMS_PER_STATEMENT):
                 chunks.append(cur)
-            chunks_by_term[term] = [" ".join(c) for c in chunks]
+                cur, used = [], 0
+            cur.append(piece)
+            used += cost
+        if cur:
+            chunks.append(cur)
 
-        total = 1
-        for term in searchable:
-            total *= len(chunks_by_term[term])
-        if total > MAX_SCOPE_QUERIES:
-            sizes = ", ".join(f"{p}: {counts[p]}" for _, p in searchable)
-            raise ParentScopeError(
-                f"This query would need {total} Zendesk searches (migrated Ids -> {sizes}); the limit is {MAX_SCOPE_QUERIES}. "
-                f"Scope by fewer parents, or add a time filter / status condition to reduce the volume."
-            )
+        if len(chunks) > MAX_SCOPE_QUERIES:
+            return ZendeskScopePlan([skeleton], filters, counts, searchable=False)
 
-        queries = [
-            " ".join(p for p in (skeleton, *combo) if p)
-            for combo in itertools.product(*(chunks_by_term[t] for t in searchable))
-        ]
+        queries = [" ".join(p for p in (skeleton, " ".join(c)) if p) for c in chunks]
         return ZendeskScopePlan(queries, filters, counts, searchable=True)
 
     # ------------------------------------------------------------------ public API
@@ -342,19 +337,24 @@ class ParentScopeService:
         )
         if not plan.searchable:
             await send_log(
-                f"[{obj_name}] These fields have no Zendesk search keyword, so records are filtered after download. "
-                f"Add conditions (status:, created>...) or a date filter to limit the download."
+                f"[{obj_name}] The scoped Ids are not sent as search keywords (no keyword for the field, or too many Ids), "
+                f"so records are filtered after download. Add conditions (status:, created>...) or a date filter to limit it."
             )
 
         records: List[dict] = []
         seen_ids = set()
         dropped = 0
+        why: Dict[str, int] = {}
+        samples: Dict[str, Any] = {}
         for q in plan.queries:
             result = await source_migrator.extract(client, creds, obj_name, q, mappings, send_log, time_filter)
             rows = result[0] if isinstance(result, tuple) else result
             for row in rows:
                 if not plan.keep(row):
                     dropped += 1
+                    for f in plan.failed_fields(row):
+                        why[f] = why.get(f, 0) + 1
+                        samples.setdefault(f, row.get(f) if isinstance(row, dict) else None)
                     continue
                 rid = record_id(row)
                 if rid is not None:
@@ -363,7 +363,8 @@ class ParentScopeService:
                     seen_ids.add(rid)
                 records.append(row)
         if dropped:
-            await send_log(f"[{obj_name}] Ignored {dropped} record(s) whose scoped field is not a migrated parent.")
+            detail = ", ".join(f"{f}: {n} (e.g. {samples[f]!r})" for f, n in why.items())
+            await send_log(f"[{obj_name}] Ignored {dropped} record(s) whose scoped field is not a migrated parent -> {detail}.")
         await send_log(f"[{obj_name}] Scoped extraction: {len(records)} record(s).")
         summary = plan.queries[0] + (f"  /* +{len(plan.queries) - 1} more search(es) */" if len(plan.queries) > 1 else "")
         return records, summary

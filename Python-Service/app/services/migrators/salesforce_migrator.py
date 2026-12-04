@@ -2,6 +2,7 @@ import os
 import urllib.parse
 import asyncio
 import re
+import time
 from app.services.crm_service import CrmService
 from app.services.resilience.retry import CircuitOpen
 from app.services.time_filter_service import (
@@ -134,6 +135,8 @@ class SalesforceMigrator:
 
         job_id, batch_ids = None, []
         resume_job_id = options.get("resumeBulkJobId")
+        job_create_seconds = 0.0
+        batch_upload_seconds = 0.0
         if resume_job_id and len(chunks) == 1:
             list_res = await client.get(f"{bulk_base_url}/job/{resume_job_id}/batch", headers=sf_headers)
             existing = [b.get("id") for b in list_res.json().get("batchInfo", [])] if list_res.status_code == 200 else []
@@ -150,6 +153,7 @@ class SalesforceMigrator:
                 await client.post(f"{bulk_base_url}/job/{resume_job_id}", json={"state": "Closed"}, headers=sf_headers)
 
         if job_id is None:
+            job_create_started = time.perf_counter()
             job_res = await client.post(f"{bulk_base_url}/job", json=job_config, headers=sf_headers)
 
             if job_res.status_code == 401:
@@ -171,6 +175,7 @@ class SalesforceMigrator:
                 return 0, len(payload), 0, [], [source_records[item["originalIndex"]] for item in payload], []
 
             job_id = job_res.json().get("id")
+            job_create_seconds = time.perf_counter() - job_create_started
             on_job_created = options.get("onBulkJobCreated")
             if on_job_created:
                 on_job_created(job_id)  # persisted BEFORE any batch is submitted
@@ -185,9 +190,17 @@ class SalesforceMigrator:
                     b_res.raise_for_status()
                     return b_res.json().get("id")
 
+            batch_upload_started = time.perf_counter()
             batch_ids = await asyncio.gather(*[upload_chunk(c) for c in chunks])
+            batch_upload_seconds = time.perf_counter() - batch_upload_started
 
+        job_close_started = time.perf_counter()
         await client.post(f"{bulk_base_url}/job/{job_id}", json={"state": "Closed"}, headers=sf_headers)
+        job_close_seconds = time.perf_counter() - job_close_started
+        await send_log(
+            f"[{target_object}] {pass_name}: Bulk API create {job_create_seconds:.2f}s, "
+            f"submit {batch_upload_seconds:.2f}s, close {job_close_seconds:.2f}s."
+        )
 
         async def bulk_get(url):
             """Bulk API GET. A session that expired mid-run (401 / InvalidSessionId) is refreshed once and replayed."""
@@ -211,9 +224,12 @@ class SalesforceMigrator:
         loop = asyncio.get_running_loop()
         poll_deadline = loop.time() + BULK_POLL_TIMEOUT_SEC
         poll_delay = 1.0
+        poll_started = time.perf_counter()
+        poll_count = 0
         while True:
             await asyncio.sleep(poll_delay)
             status_res = [await bulk_get(f"{bulk_base_url}/job/{job_id}/batch/{b_id}") for b_id in batch_ids]
+            poll_count += 1
             states = [batch_state(r) for r in status_res]
             if all(s in ("Completed", "Failed", "NotProcessed") for s in states):
                 break
@@ -224,8 +240,13 @@ class SalesforceMigrator:
                 )
             poll_delay = min(poll_delay * 1.5, 4.0)
 
+        await send_log(
+            f"[{target_object}] {pass_name}: Salesforce Bulk processing/polling took "
+            f"{time.perf_counter() - poll_started:.2f}s ({poll_count} status check(s))."
+        )
         ids_to_revert = []  
 
+        results_started = time.perf_counter()
         for i, b_id in enumerate(batch_ids):
             res = await bulk_get(f"{bulk_base_url}/job/{job_id}/batch/{b_id}/result")
             try:
@@ -268,6 +289,11 @@ class SalesforceMigrator:
                     orig_record["Target_Error"] = err_msg
                     all_error_data.append(orig_record)
                     total_error += 1
+
+        await send_log(
+            f"[{target_object}] {pass_name}: Bulk result download and processing took "
+            f"{time.perf_counter() - results_started:.2f}s."
+        )
 
         if ids_to_revert:
             await send_log(

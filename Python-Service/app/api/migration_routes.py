@@ -3,6 +3,7 @@ import inspect
 import httpx
 import traceback
 import logging
+import time
 from fastapi import APIRouter, WebSocket, WebSocketDisconnect, HTTPException, Depends
 from app.api.dependencies.auth import get_current_user
 from app.services.validator_service import process_validation_batch
@@ -670,6 +671,7 @@ async def websocket_migration(ws: WebSocket):
                 if source_crm != "csv" and not job.get("isPass3Patch", False):
                     picklist_sync_mappings = [m for m in mappings if m.get("syncPicklistValues")]
                     if picklist_sync_mappings:
+                        picklist_sync_started = time.perf_counter()
                         if source_crm == "salesforce" and target_crm == "salesforce":
                             sync_result = await PicklistSyncService.sync(
                                 client, source_creds, target_creds, user_id,
@@ -679,6 +681,11 @@ async def websocket_migration(ws: WebSocket):
                             sync_result = await MultiCrmPicklistSyncService.sync(
                                 client, source_crm, target_crm, source_creds, target_creds, user_id,
                                 source_object, target_object, picklist_sync_mappings, send_log,
+                            )
+                        if target_crm == "salesforce":
+                            await send_log(
+                                f"[{target_object}] Timing: Picklist sync took "
+                                f"{time.perf_counter() - picklist_sync_started:.2f}s."
                             )
                         if sync_result["failed"]:
                             final_status = "failed"
@@ -691,6 +698,7 @@ async def websocket_migration(ws: WebSocket):
                             return
 
                 # ---------------- extract once, then freeze ----------------
+                source_prep_started = time.perf_counter()
                 if store.is_extracted(job_index):
                     source_records = store.load_extracted(job_index)
                     if mode == "retry_failed":
@@ -765,6 +773,11 @@ async def websocket_migration(ws: WebSocket):
                     store.set_job_meta(job_index, sessionId=session_id, sourceMode=source_mode, actualQueryUsed=actual_query_used)
                     store.save_extracted(job_index, source_records)  # the freeze point: resume never re-extracts
                     store.save_ref_raw(job_index, ref_raw)          # lets a retry re-link children to parents created later
+                if target_crm == "salesforce":
+                    await send_log(
+                        f"[{target_object}] Timing: Source load/extract, reference remap, and checkpoint "
+                        f"took {time.perf_counter() - source_prep_started:.2f}s."
+                    )
 
                 if source_crm == "csv" and op_mode != "delete" and not job.get("isPass3Patch", False):
                     if mappings:
@@ -823,8 +836,13 @@ async def websocket_migration(ws: WebSocket):
                 guarded_picklists: dict = {}
                 if target_crm == "salesforce" and op_mode != "delete":
                     try:
+                        picklist_guard_started = time.perf_counter()
                         guarded_picklists = await PicklistSyncService.load_active_picklist_values(
                             client, target_creds, user_id, target_object, mappings,
+                        )
+                        await send_log(
+                            f"[{target_object}] Timing: Target picklist guard load took "
+                            f"{time.perf_counter() - picklist_guard_started:.2f}s."
                         )
                     except (PicklistSyncError, httpx.HTTPError) as exc:
                         final_status = "failed"
@@ -838,10 +856,17 @@ async def websocket_migration(ws: WebSocket):
 
                 for pass_no, pass_name, pass_op, builder_opts in plan:
                     coerce_errors: list = []  # rows rejected by the payload builder (bad type / missing match key)
+                    payload_build_started = time.perf_counter()
                     payload_data = PayloadBuilderService.build_payload(
                         source_records, mappings, {**builder_opts, "nullStrings": job.get("nullStrings")}, target_crm,
                         errors=coerce_errors,
                     )
+                    if target_crm == "salesforce":
+                        await send_log(
+                            f"[{target_object}] Timing: Built {len(payload_data):,} payload records from "
+                            f"{len(source_records):,} source records in "
+                            f"{time.perf_counter() - payload_build_started:.2f}s."
+                        )
                     if guarded_picklists:
                         _settled = store.settled_row_idxs(job_index, pass_no)
                         _locked = [i for i in payload_data if i["originalIndex"] in _settled]
@@ -870,6 +895,7 @@ async def websocket_migration(ws: WebSocket):
                     if pass_op in ("update", "upsert") and ext_id_field:
                         dedupe_key = "external_id" if target_crm == "zendesk" else ext_id_field
 
+                    pass_started = time.perf_counter()
                     await runner.run_pass(PassSpec(
                         job_idx=job_index, pass_no=pass_no, pass_name=pass_name, op_mode=pass_op,
                         target_object=target_object, ext_id_field=ext_id_field, segment_size=segment_size,
@@ -879,6 +905,11 @@ async def websocket_migration(ws: WebSocket):
                         parent_job_idx=(job_index if pass_no == 2 else parent_job_idx if pass_no == 3 else None),
                         precheck_errors=coerce_errors,
                     ))
+                    if target_crm == "salesforce":
+                        await send_log(
+                            f"[{target_object}] Timing: {pass_name} upload and checkpoint took "
+                            f"{time.perf_counter() - pass_started:.2f}s."
+                        )
 
                 # ---------------- id mapping ----------------
                 job_success_records = store.job_success_records(job_index)
