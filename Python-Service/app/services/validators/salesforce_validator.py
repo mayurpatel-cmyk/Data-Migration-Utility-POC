@@ -1,5 +1,6 @@
 import pandas as pd
 import numpy as np
+import numbers
 import pycountry
 from collections import defaultdict
 from app.utils.constants import is_valid_email
@@ -12,6 +13,19 @@ class SalesforceValidator:
             self.SF_STATE_MAP_BY_COUNTRY,
             self.SF_STATE_NAME_MAP_BY_COUNTRY,
         ) = self._build_iso_maps()
+
+    @staticmethod
+    def _whole_number_to_text(v):
+        """Whole-number numerics (ints, or floats created by pandas null-upcasting, e.g. 5.3e13) -> exact integer
+        text, so a numeric source id (Zendesk) lands in a Text field as '53466981662481', never '...81.0'.
+        Nulls and non-whole values are returned untouched."""
+        if v is None or isinstance(v, bool):
+            return v
+        if isinstance(v, numbers.Integral):
+            return str(int(v))
+        if isinstance(v, float):
+            return str(int(v)) if v == v and v.is_integer() else v
+        return v
 
     def _build_iso_maps(self):
         """
@@ -106,6 +120,10 @@ class SalesforceValidator:
 
             field_rules = sf_rules.get(sf_field, {})
             sf_type = field_rules.get('type', mapping.get('type', 'string'))
+
+            if sf_type in ('string', 'textarea'):
+                # numeric source (e.g. Zendesk id) -> text target: normalize before empty/duplicate/length checks
+                df[csv_col] = df[csv_col].map(self._whole_number_to_text)
 
             str_col = df[csv_col].astype(str).str.strip().str.lower()
             is_empty = df[csv_col].isna() | (str_col == '') | (str_col == '<na>') | (str_col == 'nat')

@@ -1414,6 +1414,9 @@ toggleProfileDropdown(event: Event): void {
   private static readonly NUMERIC_TYPES = ['number', 'integer', 'double', 'currency', 'percent', 'float'];
   private static readonly DATE_TYPES = ['date', 'datetime'];
   private static readonly TEXT_TARGET_TYPES = ['string', 'text', 'textarea', 'picklist', 'reference'];
+  // Numeric source values (e.g. Zendesk ids) can always be written losslessly to a plain text field.
+  // picklist/reference are intentionally excluded so those mappings keep their existing behaviour.
+  private static readonly TEXT_ONLY_TARGET_TYPES = ['string', 'text', 'textarea'];
 
   areTypesCompatible(srcTypeRaw: string | undefined, tgtTypeRaw: string | undefined): boolean {
     const srcType = (srcTypeRaw || 'string').toLowerCase();
@@ -1423,6 +1426,7 @@ toggleProfileDropdown(event: Event): void {
     if (srcType === tgtType) return true;
     if (srcType.includes('string') && ApiMappingComponent.TEXT_TARGET_TYPES.includes(tgtType)) return true;
     if (ApiMappingComponent.NUMERIC_TYPES.includes(srcType) && ApiMappingComponent.NUMERIC_TYPES.includes(tgtType)) return true;
+    if (ApiMappingComponent.NUMERIC_TYPES.includes(srcType) && ApiMappingComponent.TEXT_ONLY_TARGET_TYPES.includes(tgtType)) return true;
     if (ApiMappingComponent.DATE_TYPES.includes(srcType) && ApiMappingComponent.DATE_TYPES.includes(tgtType)) return true;
     return false;
   }
