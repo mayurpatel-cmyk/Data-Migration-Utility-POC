@@ -1,0 +1,329 @@
+import { Component, OnInit, OnDestroy, ViewChild, ElementRef, inject, Injector, NgZone, afterNextRender, signal, computed } from '@angular/core';
+import { CommonModule, DatePipe, TitleCasePipe } from '@angular/common';
+import { Chart, ChartConfiguration, registerables } from 'chart.js';
+import ChartDataLabels from 'chartjs-plugin-datalabels';
+import { MigrationApiService, AnalyticsSummary, HistoryFilters } from '../../../services/migration-history.service';
+import { HistoryFilterBarComponent } from './../../../theme/shared/history-filter-bar.component';
+
+Chart.register(...registerables, ChartDataLabels);
+Chart.defaults.set('plugins.datalabels', { display: true });
+
+interface KpiCard {
+  icon: string;
+  label: string;
+  value: string;
+  sublabel: string;
+  accent: 'primary' | 'success' | 'danger' | 'info' | 'warning';
+}
+
+@Component({
+  selector: 'app-migration-dashboard',
+  standalone: true,
+  imports: [CommonModule, HistoryFilterBarComponent],
+  providers: [DatePipe, TitleCasePipe],
+  templateUrl: './migration-dashboard.component.html',
+  styleUrls: ['./migration-dashboard.component.scss']
+})
+export class MigrationDashboardComponent implements OnInit, OnDestroy {
+  private migrationApi = inject(MigrationApiService);
+  private titleCasePipe = inject(TitleCasePipe);
+  private injector = inject(Injector);
+  private zone = inject(NgZone);
+
+  @ViewChild('trendCanvas') trendCanvasRef?: ElementRef<HTMLCanvasElement>;
+  @ViewChild('objectCanvas') objectCanvasRef?: ElementRef<HTMLCanvasElement>;
+  @ViewChild('pathwayCanvas') pathwayCanvasRef?: ElementRef<HTMLCanvasElement>;
+  @ViewChild('errorCanvas') errorCanvasRef?: ElementRef<HTMLCanvasElement>;
+
+  private trendChart?: Chart;
+  private objectChart?: Chart;
+  private pathwayChart?: Chart;
+  private errorChart?: Chart;
+  private pendingChartFrame?: number;
+
+  analytics = signal<AnalyticsSummary | null>(null);
+  isAnalyticsLoading = signal(true);
+  analyticsErrorMessage = signal<string | null>(null);
+  lastUpdated = signal<Date | null>(null);
+
+  private filters: HistoryFilters = {};
+
+  readonly kpiCards = computed<KpiCard[]>(() => {
+    const analytics = this.analytics();
+    if (!analytics) return [];
+    const o = analytics.overview;
+    return [
+      { icon: 'icon-upload-cloud', label: 'Migrations Run', value: `${o.totalMigrations}`, sublabel: `${o.totalRecordsMigrated.toLocaleString()} records total`, accent: 'primary' },
+      { icon: 'icon-check-circle', label: 'Success Rate', value: `${o.successRate}%`, sublabel: `${o.totalSuccess.toLocaleString()} succeeded`, accent: 'success' },
+      { icon: 'icon-alert-circle', label: 'Failed Records', value: `${o.totalErrors.toLocaleString()}`, sublabel: 'across all migrations', accent: 'danger' },
+      { icon: 'icon-check-square', label: 'Validation Runs', value: `${o.totalValidationRuns}`, sublabel: `${o.totalValidated.toLocaleString()} records checked`, accent: 'info' },
+      { icon: 'icon-shield', label: 'Validation Pass Rate', value: `${o.validationPassRate}%`, sublabel: `${o.totalInvalid.toLocaleString()} invalid found`, accent: 'primary' },
+    ];
+  });
+
+  readonly hasChartData = computed<boolean>(() => {
+    const a = this.analytics();
+    if (!a) return false;
+    return a.trend.length > 0 || a.byObject.length > 0 || a.byPathway.length > 0 || a.topErrors.length > 0;
+  });
+
+  private readonly chartPalette = [
+    '#0d6efd', '#198754', '#fd7e14', '#6f42c1',
+    '#20c997', '#dc3545', '#ffc107', '#0dcaf0',
+    '#6610f2', '#d63384',
+  ];
+
+  ngOnInit(): void {
+    this.fetchAnalytics();
+  }
+
+  ngOnDestroy(): void {
+    if (this.pendingChartFrame !== undefined) {
+      cancelAnimationFrame(this.pendingChartFrame);
+    }
+    this.destroyCharts();
+  }
+
+  onFiltersApplied(filters: HistoryFilters): void {
+    this.filters = filters;
+    this.fetchAnalytics();
+  }
+
+  fetchAnalytics(): void {
+    this.isAnalyticsLoading.set(true);
+    this.analyticsErrorMessage.set(null);
+
+    this.migrationApi.getAnalyticsSummary(this.filters).subscribe({
+      next: (res) => {
+        this.analytics.set(res);
+        this.isAnalyticsLoading.set(false);
+        this.lastUpdated.set(new Date());
+
+        afterNextRender(
+          () => this.zone.runOutsideAngular(() => {
+            if (this.pendingChartFrame !== undefined) {
+              cancelAnimationFrame(this.pendingChartFrame);
+            }
+            this.pendingChartFrame = requestAnimationFrame(() => {
+              this.pendingChartFrame = undefined;
+              this.renderCharts();
+            });
+          }),
+          { injector: this.injector }
+        );
+      },
+      error: (err) => {
+        console.error('Failed to load analytics summary', err);
+        this.analyticsErrorMessage.set('Unable to load analytics right now.');
+        this.isAnalyticsLoading.set(false);
+      }
+    });
+  }
+
+  // ==========================================
+  // CHARTS
+  // ==========================================
+  private destroyCharts(): void {
+    this.trendChart?.destroy();
+    this.objectChart?.destroy();
+    this.pathwayChart?.destroy();
+    this.errorChart?.destroy();
+    this.trendChart = this.objectChart = this.pathwayChart = this.errorChart = undefined;
+  }
+
+  private renderCharts(): void {
+    const analytics = this.analytics();
+    if (!analytics) return;
+    this.destroyCharts();
+    this.renderTrendChart(analytics);
+    this.renderObjectChart(analytics);
+    this.renderPathwayChart(analytics);
+    this.renderErrorChart(analytics);
+  }
+
+  private renderTrendChart(analytics: AnalyticsSummary): void {
+  const canvas = this.trendCanvasRef?.nativeElement;
+  if (!canvas) return;
+  const trend = analytics.trend;
+  if (trend.length === 0) return;
+
+  const isSingleDay = trend.length === 1;
+  const pointRadius = isSingleDay ? 7 : 2;
+  const pointHoverRadius = isSingleDay ? 9 : 4;
+
+  const config: ChartConfiguration<'line'> = {
+    type: 'line',
+    data: {
+      labels: trend.map(t => t.date),
+      datasets: [
+        { label: 'Migrated (Success)', data: trend.map(t => t.success), borderColor: '#198754', backgroundColor: 'rgba(25,135,84,0.12)', tension: 0.3, fill: true, pointRadius, pointHoverRadius, pointBackgroundColor: '#198754' },
+        { label: 'Migrated (Errors)', data: trend.map(t => t.errors), borderColor: '#dc3545', backgroundColor: 'rgba(220,53,69,0.08)', tension: 0.3, fill: true, pointRadius, pointHoverRadius, pointBackgroundColor: '#dc3545' },
+        { label: 'Validated (Valid)', data: trend.map(t => t.valid), borderColor: '#0d6efd', backgroundColor: 'rgba(13,110,253,0.08)', tension: 0.3, borderDash: [5, 4], pointRadius, pointHoverRadius, pointBackgroundColor: '#0d6efd' },
+        { label: 'Validated (Invalid)', data: trend.map(t => t.invalid), borderColor: '#fd7e14', backgroundColor: 'rgba(253,126,20,0.08)', tension: 0.3, borderDash: [5, 4], pointRadius, pointHoverRadius, pointBackgroundColor: '#fd7e14' },
+      ],
+    },
+    options: {
+      responsive: true,
+      maintainAspectRatio: false,
+      interaction: { mode: 'index', intersect: false },
+      plugins: {
+        legend: { position: 'bottom', labels: { boxWidth: 12, padding: 16, font: { size: 11 } } },
+        tooltip: { padding: 10, boxPadding: 4 },
+        datalabels: { display: false },
+      },
+      scales: {
+        x: {
+          ticks: { maxTicksLimit: 10, autoSkip: true },
+          grid: { display: false },
+
+          offset: isSingleDay,
+        },
+        y: { beginAtZero: true, ticks: { precision: 0 } },
+      },
+    },
+  };
+
+  this.trendChart = new Chart(canvas, config);
+}
+
+private renderObjectChart(analytics: AnalyticsSummary): void {
+  const canvas = this.objectCanvasRef?.nativeElement;
+  if (!canvas) return;
+  const rows = analytics.byObject.slice(0, 8);
+  if (rows.length === 0) return;
+
+  const config: ChartConfiguration<'bar'> = {
+    type: 'bar',
+    data: {
+      labels: rows.map(r => r.object),
+      datasets: [
+        { label: 'Success', data: rows.map(r => r.success), backgroundColor: '#198754', borderRadius: 4 },
+        { label: 'Errors', data: rows.map(r => r.errors), backgroundColor: '#dc3545', borderRadius: 4 },
+      ],
+    },
+    options: {
+      responsive: true,
+      maintainAspectRatio: false,
+      plugins: {
+        legend: { position: 'bottom', labels: { boxWidth: 12, padding: 16, font: { size: 11 } } },
+        tooltip: { padding: 10, boxPadding: 4 },
+        datalabels: {
+          color: '#fff',
+          font: { size: 11, weight: 'bold' },
+          formatter: (value: number) => (value > 0 ? value.toLocaleString() : ''), // hide 0-height segments
+          anchor: 'center',
+          align: 'center',
+        },
+      },
+      scales: {
+        x: { stacked: true, grid: { display: true }, ticks: { autoSkip: false, maxRotation: 40, minRotation: 0 } },
+        y: { stacked: true, beginAtZero: true, ticks: { precision: 0 } },
+      },
+    },
+  };
+
+  this.objectChart = new Chart(canvas, config);
+}
+
+private renderPathwayChart(analytics: AnalyticsSummary): void {
+  const canvas = this.pathwayCanvasRef?.nativeElement;
+  if (!canvas) return;
+  const rows = analytics.byPathway;
+  if (rows.length === 0) return;
+
+  const total = rows.reduce((sum, r) => sum + r.totalRecords, 0);
+
+  const config: ChartConfiguration<'doughnut'> = {
+    type: 'doughnut',
+    data: {
+      labels: rows.map(r => `${this.titleCasePipe.transform(r.sourceCrm)} \u2192 ${this.titleCasePipe.transform(r.targetCrm)}`),
+      datasets: [{
+        data: rows.map(r => r.totalRecords),
+        backgroundColor: rows.map((_, i) => this.chartPalette[i % this.chartPalette.length]),
+        borderWidth: 2,
+        borderColor: '#ffffff',
+        hoverOffset: 6,
+      }],
+    },
+    options: {
+      responsive: true,
+      maintainAspectRatio: false,
+      cutout: '62%',
+      plugins: {
+        legend: { position: 'bottom', labels: { boxWidth: 12, padding: 12, font: { size: 11 } } },
+        tooltip: {
+          padding: 10,
+          boxPadding: 4,
+          callbacks: {
+            label: (ctx) => {
+              const value = (ctx.parsed as number) ?? 0;
+              const pct = total ? ((value / total) * 100).toFixed(1) : '0.0';
+              return `${ctx.label}: ${value.toLocaleString()} records (${pct}%)`;
+            },
+          },
+        },
+        datalabels: {
+          color: '#fff',
+          font: { size: 11, weight: 'bold' },
+          textStrokeColor: 'rgba(0,0,0,0.35)',
+          textStrokeWidth: 2,
+          formatter: (value: number) => {
+            if (!total) return '';
+            const pct = (value / total) * 100;
+            if (pct < 4) return ''; // slice too thin to hold a readable label
+            return `${value.toLocaleString()}\n(${pct.toFixed(1)}%)`;
+          },
+        },
+      },
+    },
+  };
+
+  this.pathwayChart = new Chart(canvas, config);
+}
+
+private renderErrorChart(analytics: AnalyticsSummary): void {
+  const canvas = this.errorCanvasRef?.nativeElement;
+  if (!canvas) return;
+  const rows = analytics.topErrors;
+  if (rows.length === 0) return;
+
+  const config: ChartConfiguration<'bar'> = {
+    type: 'bar',
+    data: {
+      labels: rows.map(r => r.category),
+      datasets: [{ label: 'Occurrences', data: rows.map(r => r.count), backgroundColor: '#dc3545', borderRadius: 4, maxBarThickness: 28 }],
+    },
+    options: {
+      indexAxis: 'y',
+      responsive: true,
+      maintainAspectRatio: false,
+      plugins: {
+        legend: { display: true },
+        tooltip: {
+          padding: 10,
+          boxPadding: 4,
+          callbacks: {
+            afterLabel: (ctx) => {
+              const sample = rows[ctx.dataIndex]?.sample;
+              return sample ? `e.g. "${sample}"` : '';
+            },
+          },
+        },
+        datalabels: {
+          color: '#212529',
+          font: { size: 11, weight: 'bold' },
+          anchor: 'end',
+          align: 'end',
+          formatter: (value: number) => value.toLocaleString(),
+        },
+      },
+      scales: {
+        x: { beginAtZero: true, ticks: { precision: 0 }, grid: { display: true } },
+        y: { grid: { display: true } },
+      },
+    },
+  };
+
+  this.errorChart = new Chart(canvas, config);
+}
+}

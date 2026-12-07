@@ -50,11 +50,11 @@ export const NavigationItems: NavigationItem[] = [
 //     breadcrumbs: true
 //   },
   {
-    id: 'migration-docs',
-    title: 'Migration-Docs',
+    id: 'migration-dashboard',
+    title: 'Migration Dashboard',
     type: 'item',
-    url: '/migration-docs',
-    icon: 'ti ti-book', 
+    url: '/migration-dashboard',
+    icon: 'ti ti-chart-bar',
     breadcrumbs: true
   },
   {
@@ -64,6 +64,15 @@ export const NavigationItems: NavigationItem[] = [
     url: '/migration-history',
     icon: 'ti ti-history', 
     breadcrumbs: true
+  },
+  {
+    id: 'migration-docs',
+    title: 'Migration-Docs',
+    type: 'item',
+    url: '/migration-docs',
+    icon: 'ti ti-book', 
+    breadcrumbs: true
   }
+
 
 ];
