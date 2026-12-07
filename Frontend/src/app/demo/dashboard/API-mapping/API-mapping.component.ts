@@ -358,6 +358,7 @@ export class ApiMappingComponent implements OnInit, OnDestroy {
   isStrictMapping = false;
   hideMappedFields = false;
   selectedSourceObjectCount: number | null = null;
+  selectedSourceCountApproximate = false;   // true for scoped ({{MIGRATED:..}}) counts that may slightly overcount
   isSourceCountLoading = false;
   restrictMappingToQueryFields = true;
 
@@ -373,12 +374,10 @@ isProfileDropdownOpen = false;
   scopeJoin: 'AND' | 'OR' = 'AND';          // how several selected parent chips combine
   private scopeSelectClause = '';           // 'SELECT <cols> FROM <object>' used when chips build the query (Salesforce)
 
-  /** Zendesk search fields that can be scoped to migrated parents, per standard object. */
   private readonly zdScopeKeys: Record<string, string[]> = {
     tickets: ['requester_id', 'submitter_id', 'assignee_id', 'organization_id', 'group_id'],
     users: ['organization_id'],
   };
-  /** The Id map is stored under the migrated job's TARGET object, so Zendesk parents are also counted under these names. */
   private readonly zdParentAliases: Record<string, string[]> = {
     organizations: ['Account'],
     users: ['Contact', 'User'],
@@ -3178,18 +3177,14 @@ onReviewPanelDrag(event: MouseEvent): void {
       this.selectedSourceObjectCount = null;
       return;
     }
-    if (/\{\{\s*MIGRATED\s*:/i.test(query)) {
-      // The count endpoint can't resolve {{MIGRATED:...}}; the preview shows the scoped rows instead.
-      this.selectedSourceObjectCount = null;
-      return;
-    }
-
+    this.selectedSourceCountApproximate = false;
     this.isSourceCountLoading = true;
     this.cdr.detectChanges();
 
     try {
       const params = new URLSearchParams({ role: 'source' });
       if (query) params.set('query', query);
+      if (/\{\{\s*MIGRATED\s*:/i.test(query) && this.targetCrmId) params.set('targetCrmId', this.targetCrmId);
       if (timeFilter && timeFilter.startDate) {
         params.set('timeFilter', JSON.stringify(timeFilter));
       }
@@ -3210,6 +3205,7 @@ onReviewPanelDrag(event: MouseEvent): void {
 
       const data = await response.json();
       this.selectedSourceObjectCount = typeof data.count === 'number' ? data.count : null;
+      this.selectedSourceCountApproximate = !!data.approximate;
     } catch (error) {
       console.error('Object Count Error:', error);
       this.selectedSourceObjectCount = null;

@@ -1454,6 +1454,7 @@ async def get_crm_object_count(
     role: str = "source",
     query: str = "",
     timeFilter: str = "",
+    targetCrmId: str = "",   # required only when the query uses {{MIGRATED:<Object>}}
     current_user = Depends(get_current_user)
 ):
     crm_lower = crm_id.lower()
@@ -1466,13 +1467,44 @@ async def get_crm_object_count(
         except (json.JSONDecodeError, TypeError):
             raise HTTPException(status_code=400, detail="timeFilter must be valid JSON.")
 
+    scoped_queries = None
+    scope_limit = None
+    scope_approximate = False
+    if ParentScopeService.has_scope(query):
+        if not targetCrmId:
+            raise HTTPException(status_code=400, detail="targetCrmId is required when the query uses {{MIGRATED:<Object>}}.")
+        tgt = CrmService.get_active_crm_credentials(current_user.id, targetCrmId.lower(), "target")
+        scope_ctx = ScopeContext(
+            current_user.id, crm_lower, targetCrmId,
+            creds.get("instance_url") or creds.get("api_domain") or creds.get("subdomain"),
+            tgt.get("instance_url") or tgt.get("api_domain") or tgt.get("subdomain"),
+        )
+        try:
+            if crm_lower == "zendesk":
+                scoped_queries = ParentScopeService.plan_zendesk(query, scope_ctx, object_name).queries
+                scope_approximate = True
+            else:
+                scoped_queries, scope_limit, _ = ParentScopeService.expand(query, scope_ctx)
+                scope_approximate = len(scoped_queries) > 1 and bool(re.search(r"(?i)\bor\b", query))
+        except ParentScopeError as exc:
+            raise HTTPException(status_code=400, detail=str(exc))
+
     async def _fetch(token):
         creds["access_token"] = token
+        if scoped_queries:
+            gate = asyncio.Semaphore(5)
+
+            async def _count_one(q: str) -> int:
+                async with gate:
+                    return int(await CrmQueryService.get_object_count(creds, object_name, crm_lower, q, time_filter) or 0)
+
+            total = sum(await asyncio.gather(*(_count_one(q) for q in scoped_queries)))
+            return min(total, scope_limit) if scope_limit else total
         return await CrmQueryService.get_object_count(creds, object_name, crm_lower, query, time_filter)
 
     try:
         count = await _fetch(creds["access_token"])
-        return {"count": count}
+        return {"count": count, "approximate": scope_approximate}
     except HTTPException as e:
         if e.status_code == 401:
             try:
@@ -1482,7 +1514,7 @@ async def get_crm_object_count(
                     raise crm_session_expired(crm_lower, role)
                 raise
             count = await _fetch(new_token)
-            return {"count": count}
+            return {"count": count, "approximate": scope_approximate}
         raise e
 
 
