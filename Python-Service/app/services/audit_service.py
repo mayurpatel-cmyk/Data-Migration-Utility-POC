@@ -1,19 +1,31 @@
 import os
+import re
 import json
+import shutil
 import tempfile
+import threading
 import csv
 import logging
 from datetime import datetime, timezone
 from collections import Counter
 from typing import Callable, Iterable, Iterator, Optional
 from fpdf import FPDF
-from supabase import create_client
-from app.utils.config import supabase, SUPABASE_URL, SUPABASE_KEY
+from app.utils.config import supabase, make_client
+from app.utils.db_retry import call_with_retry, execute_with_retry, is_transient_network_error
 
 logger = logging.getLogger(__name__)
 
 LOGO_DIR = os.path.join(os.path.dirname(os.path.abspath(__file__)), "assets/images")
 LOGO_CANDIDATES = ["gemini-svg.svg", "logo.png"]
+
+# Reports that could not be uploaded / saved (blocked or flaky network) are kept here and synced later.
+SPOOL_ROOT = os.getenv("REPORT_SPOOL_DIR", os.path.join(os.getcwd(), "pending_reports"))
+URL_COLUMNS = {"pdf": "pdf_url", "success_csv": "success_csv_url", "error_csv": "error_csv_url"}
+_flush_lock = threading.Lock()
+
+
+def _safe_segment(value: str) -> str:
+    return re.sub(r"[^A-Za-z0-9_.-]", "_", str(value or "unknown"))
 
 
 def _resolve_logo_path():
@@ -228,18 +240,25 @@ class AuditService:
     # SHARED STORAGE UPLOAD HELPER
     # ==========================================
     @staticmethod
-    def _upload_file(local_path: str, storage_path: str, content_type: str, disposition: str, bucket: str = "migration_reports") -> str:
+    def _upload_file(local_path: str, storage_path: str, content_type: str, disposition: str,
+                     bucket: str = "migration_reports", max_retries: int = 4) -> str:
+        """Uploads with transient-network retries. The file is re-opened on every attempt (a failed attempt may have
+        consumed the stream) and `x-upsert` makes a repeated upload of the same path safe."""
         filename = os.path.basename(storage_path)
-        with open(local_path, "rb") as f:
-            supabase.storage.from_(bucket).upload(
-                storage_path,
-                f,
-                file_options={
-                    "x-upsert": "true",
-                    "content-type": content_type,
-                    "content-disposition": f'{disposition}; filename="{filename}"',
-                }
-            )
+
+        def _attempt():
+            with open(local_path, "rb") as f:
+                supabase.storage.from_(bucket).upload(
+                    storage_path,
+                    f,
+                    file_options={
+                        "x-upsert": "true",
+                        "content-type": content_type,
+                        "content-disposition": f'{disposition}; filename="{filename}"',
+                    },
+                )
+
+        call_with_retry(_attempt, max_retries=max_retries, base_delay=1.0, label=f"storage upload {storage_path}")
         return supabase.storage.from_(bucket).get_public_url(storage_path)
 
     @staticmethod
@@ -276,7 +295,7 @@ class AuditService:
         history tables see auth.uid(). Uses postgrest.auth() instead of
         auth.set_session(refresh_token=""), which validates/refreshes the session
         client-side and can raise on an empty refresh token."""
-        client = create_client(SUPABASE_URL, SUPABASE_KEY)
+        client = make_client()
         client.postgrest.auth(auth_token)
         return client
 
@@ -323,6 +342,140 @@ class AuditService:
                 os.remove(tmp_path)
 
     # ==========================================
+    # LOCAL SPOOL (survives a blocked / offline network)
+    # ==========================================
+    @staticmethod
+    def _write_csv(rows: list, fieldnames: list, path: str) -> None:
+        with open(path, "w", newline="", encoding="utf-8-sig") as f:
+            writer = csv.DictWriter(f, fieldnames=fieldnames, quoting=csv.QUOTE_MINIMAL)
+            writer.writeheader()
+            writer.writerows(rows)
+
+    @staticmethod
+    def _is_missing_column_error(exc: Exception) -> bool:
+        code = str(getattr(exc, "code", "") or "")
+        return code in ("PGRST204", "42703") or "column" in str(exc).lower()
+
+    @staticmethod
+    def _insert_history(client, history_row: dict, optional_columns: dict):
+        """Inserts the migration_history row (retrying dropped connections) and returns its id.
+        Falls back to the standard columns ONLY when the optional run_type columns genuinely don't exist --
+        a network error must never be mistaken for a missing column."""
+        full = {**history_row, **optional_columns}
+        try:
+            res = call_with_retry(lambda: client.table("migration_history").insert(full).execute(),
+                                  max_retries=4, base_delay=1.0, label="migration_history insert")
+        except Exception as exc:
+            if is_transient_network_error(exc) or not AuditService._is_missing_column_error(exc):
+                raise
+            logger.warning("[AUDIT] migration_history has no run_type columns yet (%s); saving the standard row.", exc)
+            res = call_with_retry(lambda: client.table("migration_history").insert(history_row).execute(),
+                                  max_retries=4, base_delay=1.0, label="migration_history insert (standard)")
+        data = getattr(res, "data", None) or []
+        return data[0].get("id") if data else None
+
+    @staticmethod
+    def _finalize_report(workdir: str, artifacts: list, history_row: dict, optional_columns: dict,
+                         auth_token: str, session_id: str) -> dict:
+        """Upload every artifact, save the history row, and -- if the network got in the way of either -- keep the
+        leftovers in `workdir` with a meta.json so flush_pending_reports() can finish the job later."""
+        urls = {"pdf": None, "success_csv": None, "error_csv": None, "pending": False}
+        leftovers = []
+
+        for art in artifacts:
+            try:
+                urls[art["kind"]] = AuditService._upload_file(
+                    art["local"], art["storage_path"], art["content_type"], art["disposition"])
+                os.remove(art["local"])
+            except Exception:
+                logger.exception("[AUDIT] Upload of %s failed for session %s after retries -- queued locally.",
+                                 art["kind"], session_id)
+                leftovers.append(art)
+
+        row = dict(history_row)
+        for kind, column in URL_COLUMNS.items():
+            row[column] = urls[kind]
+
+        row_id = None
+        row_saved = False
+        try:
+            row_id = AuditService._insert_history(AuditService._scoped_client(auth_token), row, optional_columns)
+            row_saved = True
+        except Exception:
+            logger.exception("[AUDIT] migration_history insert failed for session %s after retries -- queued locally.", session_id)
+
+        if row_saved and not leftovers:
+            shutil.rmtree(workdir, ignore_errors=True)
+            return urls
+
+        urls["pending"] = True
+        meta = {
+            "history_row": row,
+            "optional_columns": optional_columns,
+            "row_saved": row_saved,
+            "row_id": row_id,
+            "artifacts": leftovers,
+            "session_id": session_id,
+            "created_at": datetime.now(timezone.utc).isoformat(),
+        }
+        with open(os.path.join(workdir, "meta.json"), "w", encoding="utf-8") as f:
+            json.dump(meta, f)
+        return urls
+
+    @staticmethod
+    def flush_pending_reports(user_id: str, auth_token: str) -> dict:
+        """Finishes uploads / history inserts that were queued while the network was unusable. Safe to call at any
+        time (it is a no-op when nothing is queued) and only touches the calling user's own queue."""
+        root = os.path.join(SPOOL_ROOT, _safe_segment(user_id))
+        result = {"synced": 0, "remaining": 0}
+        if not os.path.isdir(root):
+            return result
+        if not _flush_lock.acquire(blocking=False):  # another flush is already running in this process
+            result["remaining"] = len(os.listdir(root))
+            return result
+        try:
+            client = None
+            for name in sorted(os.listdir(root)):
+                workdir = os.path.join(root, name)
+                meta_path = os.path.join(workdir, "meta.json")
+                if not os.path.isfile(meta_path):
+                    continue
+                try:
+                    with open(meta_path, encoding="utf-8") as f:
+                        meta = json.load(f)
+
+                    for art in list(meta["artifacts"]):
+                        if not os.path.exists(art["local"]):
+                            meta["artifacts"].remove(art)
+                            continue
+                        url = AuditService._upload_file(art["local"], art["storage_path"], art["content_type"],
+                                                        art["disposition"], max_retries=2)
+                        meta["history_row"][URL_COLUMNS[art["kind"]]] = url
+                        meta["artifacts"].remove(art)
+                        os.remove(art["local"])
+
+                    client = client or AuditService._scoped_client(auth_token)
+                    urls_only = {col: meta["history_row"].get(col) for col in URL_COLUMNS.values()}
+                    if meta.get("row_saved") and meta.get("row_id"):
+                        call_with_retry(lambda: client.table("migration_history").update(urls_only)
+                                        .eq("id", meta["row_id"]).execute(), max_retries=2, label="history url update")
+                    elif not meta.get("row_saved"):
+                        AuditService._insert_history(client, meta["history_row"], meta["optional_columns"])
+                    shutil.rmtree(workdir, ignore_errors=True)
+                    result["synced"] += 1
+                except Exception:
+                    logger.warning("[AUDIT] Pending report %s still can't be synced; will try again later.", name, exc_info=True)
+                    try:  # keep upload progress so finished artifacts aren't re-sent
+                        with open(meta_path, "w", encoding="utf-8") as f:
+                            json.dump(meta, f)
+                    except Exception:
+                        pass
+                    result["remaining"] += 1
+        finally:
+            _flush_lock.release()
+        return result
+
+    # ==========================================
     # MIGRATION REPORTS
     # ==========================================
     @staticmethod
@@ -352,6 +505,12 @@ class AuditService:
             file_id = f"{session_id}_restart_{(run_id or '')[-8:] or 'run'}"
 
         effective_query = actual_query_used or AuditService._build_effective_query(source_crm, target_object, extraction_query, time_filter)
+
+        # Everything is generated locally FIRST (needs no network); uploading / saving comes afterwards and can fail
+        # or be retried later without losing the report.
+        workdir = os.path.join(SPOOL_ROOT, _safe_segment(user_id), _safe_segment(file_id))
+        os.makedirs(workdir, exist_ok=True)
+        artifacts: list = []
 
         # ==========================================
         # 1. GENERATE & UPLOAD PDF SUMMARY
@@ -458,39 +617,35 @@ class AuditService:
                     pdf.cell(140, 7, txt=s(item['category']), border=1)
                     pdf.cell(50, 7, txt=s(str(item['count'])), border=1, ln=True, align="C")
 
-            temp_pdf = os.path.join(tempfile.gettempdir(), f"{file_id}.pdf")
-            pdf.output(temp_pdf)
-
             pdf_filename = f"{file_id}.pdf"
-            urls["pdf"] = AuditService._upload_file(
-                temp_pdf, f"{user_id}/{pdf_filename}",
-                content_type="application/pdf",
-                disposition="inline",
-            )
-            os.remove(temp_pdf)
+            pdf_path = os.path.join(workdir, pdf_filename)
+            pdf.output(pdf_path)
+            artifacts.append({"kind": "pdf", "local": pdf_path, "storage_path": f"{user_id}/{pdf_filename}",
+                              "content_type": "application/pdf", "disposition": "inline"})
         except Exception:
             logger.exception(
-                "[AUDIT] PDF summary generation/upload failed for session %s -- "
+                "[AUDIT] PDF summary generation failed for session %s -- "
                 "continuing without it so the history row still gets saved.", session_id
             )
 
         # ==========================================
-        # 2. GENERATE & UPLOAD SUCCESS CSV
+        # 2. GENERATE SUCCESS CSV
         # ==========================================
         try:
             if success_count > 0:
-                fieldnames = list(success_data[0].keys())
-                urls["success_csv"] = AuditService._upload_csv(
-                    success_data, fieldnames, f"{user_id}/{file_id}_success.csv"
-                )
+                csv_name = f"{file_id}_success.csv"
+                csv_path = os.path.join(workdir, csv_name)
+                AuditService._write_csv(success_data, list(success_data[0].keys()), csv_path)
+                artifacts.append({"kind": "success_csv", "local": csv_path, "storage_path": f"{user_id}/{csv_name}",
+                                  "content_type": "text/csv; charset=utf-8", "disposition": "attachment"})
         except Exception:
             logger.exception(
-                "[AUDIT] Success CSV generation/upload failed for session %s -- "
+                "[AUDIT] Success CSV generation failed for session %s -- "
                 "continuing without it so the history row still gets saved.", session_id
             )
 
         # ==========================================
-        # 3. GENERATE & UPLOAD ERROR CSV
+        # 3. GENERATE ERROR CSV
         # ==========================================
         try:
             if error_count > 0:
@@ -500,21 +655,26 @@ class AuditService:
                     flat_rec["Migration_Error_Message"] = err.get("error", "Unknown Error")
                     flat_errors.append(flat_rec)
 
-                fieldnames = ["Migration_Error_Message"] + [k for k in flat_errors[0].keys() if k != "Migration_Error_Message"]
-                urls["error_csv"] = AuditService._upload_csv(
-                    flat_errors, fieldnames, f"{user_id}/{file_id}_error.csv"
-                )
+                # union of keys: records can have different shapes, and DictWriter raises on unknown keys
+                fieldnames = ["Migration_Error_Message"]
+                for rec in flat_errors:
+                    for key in rec:
+                        if key not in fieldnames:
+                            fieldnames.append(key)
+                csv_name = f"{file_id}_error.csv"
+                csv_path = os.path.join(workdir, csv_name)
+                AuditService._write_csv(flat_errors, fieldnames, csv_path)
+                artifacts.append({"kind": "error_csv", "local": csv_path, "storage_path": f"{user_id}/{csv_name}",
+                                  "content_type": "text/csv; charset=utf-8", "disposition": "attachment"})
         except Exception:
             logger.exception(
-                "[AUDIT] Error CSV generation/upload failed for session %s -- "
+                "[AUDIT] Error CSV generation failed for session %s -- "
                 "continuing without it so the history row still gets saved.", session_id
             )
 
         # ==========================================
-        # 4. SAVE TO DATABASE
+        # 4. UPLOAD + SAVE TO DATABASE (retried; queued locally if the network stays unusable)
         # ==========================================
-        scoped_client = AuditService._scoped_client(auth_token)
-
         history_row = {
             "user_id": user_id,
             "session_id": session_id,
@@ -524,20 +684,23 @@ class AuditService:
             "total_records": total,
             "success_count": success_count,
             "error_count": error_count,
-            "pdf_url": urls["pdf"],
-            "success_csv_url": urls["success_csv"],
-            "error_csv_url": urls["error_csv"],
+            "pdf_url": None,
+            "success_csv_url": None,
+            "error_csv_url": None,
             "error_summary": error_summary,
             "migration_mode": migration_mode_display,
             "source_mode": source_mode,
         }
         optional_columns = {"run_type": run_kind, "retry_round": retry_round or None, "run_id": run_id, "parent_run_id": parent_run_id}
-        try:
-            scoped_client.table("migration_history").insert({**history_row, **optional_columns}).execute()
-        except Exception as exc:
-            logger.warning("[AUDIT] migration_history has no run_type columns yet (%s); saving the standard row.", exc)
-            scoped_client.table("migration_history").insert(history_row).execute()
 
+        urls = AuditService._finalize_report(workdir, artifacts, history_row, optional_columns, auth_token, session_id)
+
+        if not urls["pending"]:
+            # The network works right now: also finish anything an earlier (blocked) run left behind.
+            try:
+                AuditService.flush_pending_reports(user_id, auth_token)
+            except Exception:
+                logger.warning("[AUDIT] Could not flush earlier pending reports.", exc_info=True)
         return urls
 
     # ==========================================
@@ -626,8 +789,9 @@ class AuditService:
 
     @staticmethod
     def _save_validation_row(scoped_client, session_id: str, row: dict) -> None:
+        table = lambda: scoped_client.table("validation_history")  # noqa: E731
         try:
-            scoped_client.table("validation_history").upsert(row, on_conflict="session_id").execute()
+            execute_with_retry(table().upsert(row, on_conflict="session_id"), max_retries=4, base_delay=1.0)
             return
         except Exception as e:
             error_code = getattr(e, "code", None)
@@ -644,14 +808,8 @@ class AuditService:
                 session_id,
             )
 
-        existing = (
-            scoped_client.table("validation_history")
-            .select("id")
-            .eq("session_id", session_id)
-            .limit(1)
-            .execute()
-        )
+        existing = execute_with_retry(table().select("id").eq("session_id", session_id).limit(1))
         if existing.data:
-            scoped_client.table("validation_history").update(row).eq("session_id", session_id).execute()
+            execute_with_retry(table().update(row).eq("session_id", session_id))
         else:
-            scoped_client.table("validation_history").insert(row).execute()
+            execute_with_retry(table().insert(row))

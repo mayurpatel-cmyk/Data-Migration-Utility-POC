@@ -67,7 +67,7 @@ export const NavigationItems: NavigationItem[] = [
   },
   {
     id: 'migration-docs',
-    title: 'Migration-Docs',
+    title: 'Migration-Guide',
     type: 'item',
     url: '/migration-docs',
     icon: 'ti ti-book', 

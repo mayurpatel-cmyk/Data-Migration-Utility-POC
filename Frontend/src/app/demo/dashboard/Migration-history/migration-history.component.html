@@ -57,12 +57,13 @@
             <h5 class="fw-bold">Fetching Records...</h5>
           </div>
           } @else if (errorMessage(); as error) {
-          <div class="alert alert-danger m-0 d-flex align-items-center shadow-sm">
-            <i class="feather icon-alert-triangle fs-4 me-3"></i>
-            <div>
+          <div class="alert alert-danger m-0 d-flex align-items-center shadow-sm gap-3">
+            <i class="feather icon-alert-triangle fs-4"></i>
+            <div class="flex-grow-1">
               <h6 class="fw-bold mb-0">Error</h6>
               <span class="small">{{ error }}</span>
             </div>
+            <button class="btn btn-sm btn-outline-danger" (click)="fetchHistory()">Retry</button>
           </div>
 
           <!-- ===================== MIGRATIONS TAB ===================== -->
@@ -129,19 +130,20 @@
                   </td>
 
                   <td>
-                    <span class="badge bg-primary-subtle text-primary border border-primary-subtle py-1 px-2">
-                      <i class="feather icon-box me-1"></i> {{ log.target_object }}
-                    </span>
-                    @if ($any(log).run_type === 'retry') {
-                    <span class="badge bg-warning-subtle text-warning-emphasis border border-warning-subtle py-1 px-2 ms-1"
-                      title="This row is a retry of failed records, not a normal migration">
-                      <i class="feather icon-refresh-cw me-1"></i> Retry{{ $any(log).retry_round ? ' #' + $any(log).retry_round : '' }}
-                    </span>
-                    } @else if ($any(log).run_type === 'restart') {
-                    <span class="badge bg-info-subtle text-info-emphasis border border-info-subtle py-1 px-2 ms-1" title="Started over from an earlier run">
-                      <i class="feather icon-rotate-ccw me-1"></i> Restart
-                    </span>
-                    }
+                    <div class="object-cell">
+                      <span class="badge bg-primary-subtle text-primary border border-primary-subtle py-1 px-2 text-nowrap">
+                        <i class="feather icon-box me-1"></i> {{ log.target_object }}
+                      </span>
+                      @if (log.run_type === 'retry') {
+                      <span class="run-tag run-tag-retry" title="This row is a retry of failed records, not a normal migration">
+                        <i class="feather icon-refresh-cw"></i> Retry{{ log.retry_round ? ' #' + log.retry_round : '' }}
+                      </span>
+                      } @else if (log.run_type === 'restart') {
+                      <span class="run-tag run-tag-restart" title="Started over from an earlier run">
+                        <i class="feather icon-rotate-ccw"></i> Restart
+                      </span>
+                      }
+                    </div>
                   </td>
 
                   <td>
@@ -184,8 +186,7 @@
                   </td>
 
                   <td>
-                    <span class="badge bg-dark text-dark border py-1 px-2 d-flex align-items-center gap-1 shadow-sm"
-                      style="width: fit-content;" [title]="log.source_mode || migrationModeLabel(log)">
+                    <span class="mode-badge" [ngClass]="migrationModeClass(log)" [title]="log.source_mode || migrationModeLabel(log)">
                       <i class="feather" [ngClass]="migrationModeIcon(log)"></i>
                       {{ migrationModeLabel(log) }}
                     </span>
@@ -251,7 +252,9 @@
                   <th class="py-3 text-muted small fw-bold text-uppercase">Object</th>
                   <th class="py-3 text-muted small fw-bold text-uppercase">Records</th>
                   <th class="py-3 text-muted small fw-bold text-uppercase">Pass Rate</th>
+                  @if (hasValidationErrors()) {
                   <th class="py-3 text-muted small fw-bold text-uppercase">Top Errors</th>
+                  }
                   <th class="py-3 pe-4 text-end text-muted small fw-bold text-uppercase">Download</th>
                 </tr>
               </thead>
@@ -309,30 +312,28 @@
                   </td>
 
                   <td>
-                    @if (log.invalid_count === 0) {
-                    <span class="badge bg-success-subtle text-success border border-success-subtle shadow-sm py-1 px-2">
-                      <i class="feather icon-check"></i> 100% Valid
-                    </span>
+                    @if (log.total_records === 0) {
+                    <span class="pass-badge pass-badge-neutral">—</span>
+                    } @else if (log.invalid_count === 0) {
+                    <span class="pass-badge pass-badge-success"><i class="feather icon-check"></i> {{ passRate(log) }}% · All valid</span>
                     } @else if (log.valid_count === 0) {
-                    <span class="badge bg-danger-subtle text-danger border border-danger-subtle shadow-sm py-1 px-2">
-                      <i class="feather icon-x"></i> All Invalid
-                    </span>
+                    <span class="pass-badge pass-badge-danger"><i class="feather icon-x"></i> {{ passRate(log) }}% · All invalid</span>
                     } @else {
-                    <span class="badge bg-warning-subtle text-warning-emphasis border border-warning-subtle shadow-sm py-1 px-2">
-                      <i class="feather icon-alert-triangle"></i> Mixed
-                    </span>
+                    <span class="pass-badge pass-badge-warning"><i class="feather icon-alert-triangle"></i> {{ passRate(log) }}% · Mixed</span>
                     }
                   </td>
 
+                  @if (hasValidationErrors()) {
                   <td>
                     @if (log.error_summary && log.error_summary.length > 0) {
-                    <span class="small text-muted" [title]="topErrorCategories(log.error_summary, 8)">
+                    <span class="small text-dark" [title]="topErrorCategories(log.error_summary, 8)">
                       {{ topErrorCategories(log.error_summary) }}
                     </span>
                     } @else {
                     <span class="small text-muted">—</span>
                     }
                   </td>
+                  }
 
                   <td class="pe-4 text-end">
                     <div class="download-actions">

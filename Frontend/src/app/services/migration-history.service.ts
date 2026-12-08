@@ -1,6 +1,6 @@
 import { Injectable } from '@angular/core';
 import { HttpClient, HttpHeaders, HttpParams } from '@angular/common/http';
-import { Observable } from 'rxjs';
+import { Observable, MonoTypeOperatorFunction, retry, throwError, timer } from 'rxjs';
 import { environment } from 'src/environments/environment';
 
 export interface ErrorSummaryItem {
@@ -24,7 +24,9 @@ export interface MigrationHistoryRecord {
   error_csv_url: string | null;
   error_summary?: ErrorSummaryItem[] | null;
   migration_mode?: string | null;
-   source_mode?: string | null;
+  source_mode?: string | null;
+  run_type?: 'retry' | 'restart' | null;
+  retry_round?: number | null;
 }
 
 export interface ValidationHistoryRecord {
@@ -113,6 +115,21 @@ export interface HistoryFilters {
   endDate?: string;
 }
 
+/**
+ * Retries a request a couple of times, but ONLY for failures that are worth retrying: a dropped connection
+ * (status 0) or a 5xx from the API gateway / backend. 4xx responses (bad filter, expired auth) fail immediately.
+ */
+function retryTransient<T>(maxRetries = 2, baseDelayMs = 400): MonoTypeOperatorFunction<T> {
+  return retry<T>({
+    count: maxRetries,
+    delay: (error: unknown, attempt: number) => {
+      const status = (error as { status?: number } | null)?.status;
+      const transient = status === 0 || (typeof status === 'number' && status >= 500);
+      return transient ? timer(baseDelayMs * attempt) : throwError(() => error);
+    },
+  });
+}
+
 @Injectable({ providedIn: 'root' })
 export class MigrationApiService {
 
@@ -141,21 +158,30 @@ export class MigrationApiService {
   getMigrationHistory(filters?: HistoryFilters): Observable<{ success: boolean; history: MigrationHistoryRecord[] }> {
     return this.http.get<{ success: boolean; history: MigrationHistoryRecord[] }>(
       `${this.baseUrl}/migration-history`,
-      { params: this.buildParams(filters),headers: this.getAuthHeaders() }
-    );
+      { params: this.buildParams(filters), headers: this.getAuthHeaders() }
+    ).pipe(retryTransient());
   }
 
   getValidationHistory(filters?: HistoryFilters): Observable<{ success: boolean; history: ValidationHistoryRecord[] }> {
     return this.http.get<{ success: boolean; history: ValidationHistoryRecord[] }>(
       `${this.baseUrl}/validation-history`,
-      { params: this.buildParams(filters),headers: this.getAuthHeaders() }
-    );
+      { params: this.buildParams(filters), headers: this.getAuthHeaders() }
+    ).pipe(retryTransient());
   }
 
   getAnalyticsSummary(filters?: HistoryFilters): Observable<{ success: boolean } & AnalyticsSummary> {
     return this.http.get<{ success: boolean } & AnalyticsSummary>(
       `${this.baseUrl}/analytics/summary`,
-      { params: this.buildParams(filters),headers: this.getAuthHeaders()}
+      { params: this.buildParams(filters), headers: this.getAuthHeaders() }
+    ).pipe(retryTransient());
+  }
+
+  /** Finishes report uploads the server queued while the network was blocking Supabase. No-op when nothing is queued. */
+  syncPendingReports(): Observable<{ success: boolean; synced: number; remaining: number }> {
+    return this.http.post<{ success: boolean; synced: number; remaining: number }>(
+      `${this.baseUrl}/migration-history/sync-pending`,
+      {},
+      { headers: this.getAuthHeaders() }
     );
   }
 }

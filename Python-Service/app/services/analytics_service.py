@@ -47,14 +47,14 @@ class AnalyticsService:
 
     @staticmethod
     def _build_overview(migration_rows: list, validation_rows: list) -> dict:
-        total_records = sum(r.get("total_records", 0) for r in migration_rows)
-        total_success = sum(r.get("success_count", 0) for r in migration_rows)
-        total_errors = sum(r.get("error_count", 0) for r in migration_rows)
+        total_records = sum((r.get("total_records") or 0) for r in migration_rows)
+        total_success = sum((r.get("success_count") or 0) for r in migration_rows)
+        total_errors = sum((r.get("error_count") or 0) for r in migration_rows)
 
-        total_validated = sum(r.get("total_records", 0) for r in validation_rows)
-        total_valid = sum(r.get("valid_count", 0) for r in validation_rows)
-        total_invalid = sum(r.get("invalid_count", 0) for r in validation_rows)
-        total_duplicates = sum(r.get("duplicate_count", 0) for r in validation_rows)
+        total_validated = sum((r.get("total_records") or 0) for r in validation_rows)
+        total_valid = sum((r.get("valid_count") or 0) for r in validation_rows)
+        total_invalid = sum((r.get("invalid_count") or 0) for r in validation_rows)
+        total_duplicates = sum((r.get("duplicate_count") or 0) for r in validation_rows)
 
         return {
             "totalMigrations": len(migration_rows),
@@ -77,9 +77,9 @@ class AnalyticsService:
             obj = row.get("target_object") or "Unknown"
             b = buckets[obj]
             b["migrations"] += 1
-            b["totalRecords"] += row.get("total_records", 0)
-            b["success"] += row.get("success_count", 0)
-            b["errors"] += row.get("error_count", 0)
+            b["totalRecords"] += (row.get("total_records") or 0)
+            b["success"] += (row.get("success_count") or 0)
+            b["errors"] += (row.get("error_count") or 0)
 
         result = [
             {
@@ -101,9 +101,9 @@ class AnalyticsService:
             key = (row.get("source_crm") or "unknown", row.get("target_crm") or "unknown")
             b = buckets[key]
             b["migrations"] += 1
-            b["totalRecords"] += row.get("total_records", 0)
-            b["success"] += row.get("success_count", 0)
-            b["errors"] += row.get("error_count", 0)
+            b["totalRecords"] += (row.get("total_records") or 0)
+            b["success"] += (row.get("success_count") or 0)
+            b["errors"] += (row.get("error_count") or 0)
 
         result = [
             {
@@ -126,14 +126,14 @@ class AnalyticsService:
         for row in migration_rows:
             b = buckets[_day_key(row.get("created_at"))]
             b["migrations"] += 1
-            b["success"] += row.get("success_count", 0)
-            b["errors"] += row.get("error_count", 0)
+            b["success"] += (row.get("success_count") or 0)
+            b["errors"] += (row.get("error_count") or 0)
 
         for row in validation_rows:
             b = buckets[_day_key(row.get("created_at"))]
             b["validationRuns"] += 1
-            b["valid"] += row.get("valid_count", 0)
-            b["invalid"] += row.get("invalid_count", 0)
+            b["valid"] += (row.get("valid_count") or 0)
+            b["invalid"] += (row.get("invalid_count") or 0)
 
         return [
             {"date": day, **stats}
@@ -152,7 +152,7 @@ class AnalyticsService:
         for row in list(migration_rows) + list(validation_rows):
             for item in (row.get("error_summary") or []):
                 category = item.get("category", "Other")
-                counts[category] += item.get("count", 0)
+                counts[category] += (item.get("count") or 0)
                 if category not in samples and item.get("sample"):
                     samples[category] = item.get("sample")
 
@@ -168,10 +168,10 @@ class AnalyticsService:
         for row in validation_rows:
             obj = row.get("target_object") or "Unknown"
             b = buckets[obj]
-            b["totalValidated"] += row.get("total_records", 0)
-            b["valid"] += row.get("valid_count", 0)
-            b["invalid"] += row.get("invalid_count", 0)
-            b["duplicates"] += row.get("duplicate_count", 0)
+            b["totalValidated"] += (row.get("total_records") or 0)
+            b["valid"] += (row.get("valid_count") or 0)
+            b["invalid"] += (row.get("invalid_count") or 0)
+            b["duplicates"] += (row.get("duplicate_count") or 0)
 
         result = [
             {

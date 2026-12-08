@@ -45,7 +45,15 @@
 }
 
 .kpi-value {
+  font-size: clamp(1.2rem, 1.05rem + 0.5vw, 1.6rem);
   line-height: 1.2;
+  color: #212529;
+  font-variant-numeric: tabular-nums;
+  overflow-wrap: anywhere;
+}
+
+.kpi-card .card-body {
+  min-width: 0;
 }
 
 // ==========================================

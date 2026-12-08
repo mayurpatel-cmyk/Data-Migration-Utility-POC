@@ -184,6 +184,26 @@ def _iter_session_rows(db_path: str, is_valid: bool):
         conn.close()
 
 
+async def _run_blocking_with_heartbeat(websocket, fn, waiting_log: str, interval: float = 8.0, **kwargs):
+    """Runs a blocking function (network uploads, PDF generation) in a worker thread so the event loop -- and with it
+    the websocket ping/pong and every other request -- keeps running, and sends a progress line every `interval`
+    seconds so the browser / proxy never sees a silent socket during a slow upload."""
+    task = asyncio.create_task(asyncio.to_thread(fn, **kwargs))
+    try:
+        while True:
+            done, _ = await asyncio.wait({task}, timeout=interval)
+            if done:
+                return task.result()
+            try:
+                await websocket.send_json({"log": waiting_log, "status": "Finalizing"})
+            except Exception:
+                pass  # client went away; keep the worker running so the report still gets saved / queued
+    except asyncio.CancelledError:
+        # Don't abandon the worker: let it finish saving (or queueing) the report in the background.
+        task.add_done_callback(lambda t: t.exception() if not t.cancelled() else None)
+        raise
+
+
 def _persist_validation_history(*, user_id, session_id, source_crm, target_crm, target_object,
                                 stats, db_path, auth_token, user_email=None, user_name=None):
     """Saves the validation_history row + valid/invalid CSVs from the staging DB.
@@ -1014,7 +1034,10 @@ async def websocket_migration(ws: WebSocket):
             _kind = store.run_kind_info()
             try:
                 await websocket.send_json({"log": "Generating Audit Reports (PDF & CSV)...", "status": "Finalizing"})
-                report_urls = AuditService.generate_and_save_reports(
+                report_urls = await _run_blocking_with_heartbeat(
+                    websocket,
+                    AuditService.generate_and_save_reports,
+                    "Still saving audit reports - the network looks slow, retrying...",
                     user_id=user_id,
                     session_id=last_meta.get("sessionId") or f"direct_{str(uuid.uuid4())[:8]}",
                     source_crm=source_crm,
@@ -1040,6 +1063,13 @@ async def websocket_migration(ws: WebSocket):
             except Exception:
                 logger.exception("Failed to generate/persist migration reports for run %s", store.run_id)
                 report_urls = {}
+
+            if report_urls.get("pending"):
+                await websocket.send_json({
+                    "log": "The network blocked the report upload. Your PDF/CSV reports are saved on the server and "
+                           "will sync to History automatically as soon as the connection works (open Migration History to retry now).",
+                    "status": "Finalizing",
+                })
 
             if retry_summary:
                 await websocket.send_json({

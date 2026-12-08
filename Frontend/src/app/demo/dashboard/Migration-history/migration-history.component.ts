@@ -1,7 +1,7 @@
-import { Component, OnInit, inject, Injector, NgZone, afterNextRender, signal, computed } from '@angular/core';
+import { Component, OnDestroy, OnInit, inject, Injector, NgZone, afterNextRender, signal, computed } from '@angular/core';
 import { CommonModule, DatePipe, TitleCasePipe } from '@angular/common';
 import { FormsModule } from '@angular/forms';
-import { forkJoin } from 'rxjs';
+import { Subscription, forkJoin } from 'rxjs';
 import {
   MigrationApiService,
   MigrationHistoryRecord,
@@ -20,7 +20,7 @@ type HistoryTab = 'migrations' | 'validations';
   templateUrl: './migration-history.component.html',
   styleUrls: ['./migration-history.component.scss']
 })
-export class MigrationHistoryComponent implements OnInit {
+export class MigrationHistoryComponent implements OnInit, OnDestroy {
   private migrationApi = inject(MigrationApiService);
   private injector = inject(Injector);
   private zone = inject(NgZone);
@@ -38,6 +38,12 @@ export class MigrationHistoryComponent implements OnInit {
   lastUpdated = signal<Date | null>(null);
 
   private filters: HistoryFilters = {};
+  private request?: Subscription;
+
+  /** Only show the "Top Errors" column when at least one validation run (on any page) actually has error categories. */
+  readonly hasValidationErrors = computed<boolean>(() =>
+    this.validationLogs().some(l => (l.error_summary?.length ?? 0) > 0)
+  );
 
   // ==========================================
   // PAGINATION (client-side, per tab)
@@ -94,16 +100,32 @@ export class MigrationHistoryComponent implements OnInit {
 
   ngOnInit(): void {
     this.fetchHistory();
+    this.syncPendingReports();
+  }
+
+  /** Reports the server queued while the network blocked Supabase get synced now; reload the list if any landed. */
+  private syncPendingReports(): void {
+    this.migrationApi.syncPendingReports().subscribe({
+      next: (res) => { if (res.synced > 0) this.fetchHistory(); },
+      error: () => { /* best effort: the server retries on the next report or the next visit */ }
+    });
+  }
+
+  ngOnDestroy(): void {
+    this.request?.unsubscribe();
   }
 
   // ==========================================
   // DATA LOADING
   // ==========================================
   fetchHistory(): void {
+    // Cancel the previous in-flight pair of requests so repeated Apply/Reset clicks can't race each other
+    // (an abandoned request failing used to flash the error banner over a perfectly good newer result).
+    this.request?.unsubscribe();
     this.isLoading.set(true);
     this.errorMessage.set(null);
 
-    forkJoin({
+    this.request = forkJoin({
       migrations: this.migrationApi.getMigrationHistory(this.filters),
       validations: this.migrationApi.getValidationHistory(this.filters),
     }).subscribe({
@@ -197,6 +219,11 @@ export class MigrationHistoryComponent implements OnInit {
     return { r: (bigint >> 16) & 255, g: (bigint >> 8) & 255, b: bigint & 255 };
   }
 
+  passRate(log: ValidationHistoryRecord): number {
+    if (!log.total_records) return 0;
+    return Math.round((log.valid_count / log.total_records) * 1000) / 10;
+  }
+
   topErrorCategories(summary: { category: string; count: number }[] | null | undefined, limit = 2): string {
     if (!summary || summary.length === 0) return '';
     return summary.slice(0, limit).map(s => `${s.category} (${s.count})`).join(', ');
@@ -205,6 +232,14 @@ export class MigrationHistoryComponent implements OnInit {
   migrationModeLabel(log: MigrationHistoryRecord): string {
     if (log.migration_mode) return log.migration_mode;
     return (log.source_crm || '').toLowerCase() === 'csv' ? 'CSV / Excel Upload' : 'Direct API Sync';
+  }
+
+  migrationModeClass(log: MigrationHistoryRecord): string {
+    const mode = (log.migration_mode || '').toLowerCase();
+    if (mode.includes('csv')) return 'mode-csv';
+    if (mode.includes('staged')) return 'mode-staged';
+    if (mode.includes('api')) return 'mode-api';
+    return (log.source_crm || '').toLowerCase() === 'csv' ? 'mode-csv' : 'mode-api';
   }
 
   migrationModeIcon(log: MigrationHistoryRecord): string {
