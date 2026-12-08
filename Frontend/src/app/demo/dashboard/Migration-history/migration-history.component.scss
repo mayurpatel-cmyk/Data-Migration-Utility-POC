@@ -299,13 +299,44 @@
     min-width: 64px;
   }
 
+  // Explicit neutral colours for every state (no blue, no theme-dependent text colour), so the page numbers are
+  // always readable -- not only while hovered.
   .page-link {
     cursor: pointer;
     user-select: none;
+    min-width: 2.1rem;
+    text-align: center;
+    background-color: #ffffff !important;
+    color: #212529 !important;
+    border: 1px solid #ced4da !important;
+    font-weight: 500;
+    transition: background-color 0.12s ease, color 0.12s ease, border-color 0.12s ease;
+
+    &:hover {
+      background-color: #e9ecef !important;
+      color: #000000 !important;
+      border-color: #adb5bd !important;
+    }
+
+    &:focus,
+    &:focus-visible {
+      box-shadow: 0 0 0 0.15rem rgba(33, 37, 41, 0.15) !important;
+      outline: none;
+    }
+  }
+
+  .page-item.active .page-link {
+    background-color: #343a40 !important;
+    color: #ffffff !important;
+    border-color: #343a40 !important;
+    font-weight: 700;
   }
 
   .page-item.disabled .page-link {
     pointer-events: none;
+    background-color: #f8f9fa !important;
+    color: #868e96 !important;
+    border-color: #dee2e6 !important;
   }
 }
 
