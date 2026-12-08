@@ -24,7 +24,7 @@
   </div>
 
   <!-- FILTER BAR -->
-  <app-history-filter-bar (apply)="onFiltersApplied($event)"></app-history-filter-bar>
+  <app-history-filter-bar [busy]="isLoading()" (apply)="onFiltersApplied($event)"></app-history-filter-bar>
 
   <!-- ========================================== -->
   <!-- HISTORY TABLES (Migrations / Validations) -->

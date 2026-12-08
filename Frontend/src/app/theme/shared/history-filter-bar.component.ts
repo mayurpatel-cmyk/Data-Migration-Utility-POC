@@ -1,4 +1,4 @@
-import { ChangeDetectionStrategy, Component, EventEmitter, Output } from '@angular/core';
+import { ChangeDetectionStrategy, Component, EventEmitter, Input, Output } from '@angular/core';
 import { FormsModule } from '@angular/forms';
 import { HistoryFilters } from '../../services/migration-history.service';
 
@@ -52,8 +52,8 @@ export const CRM_OPTIONS: readonly { id: string; name: string }[] = [
               <input type="date" class="form-control form-control-sm" [(ngModel)]="filters.endDate">
             </div>
             <div class="col-12 col-md-2 d-flex gap-2">
-              <button class="btn btn-sm btn-primary flex-fill" (click)="applyFilters()">Apply</button>
-              <button class="btn btn-sm btn-outline-secondary" (click)="resetFilters()" title="Reset filters">
+              <button class="btn btn-sm btn-primary flex-fill" [disabled]="busy" (click)="applyFilters()">Apply</button>
+              <button class="btn btn-sm btn-outline-secondary" [disabled]="busy" (click)="resetFilters()" title="Reset filters">
                 <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"
                   stroke-linecap="round" stroke-linejoin="round">
                   <path d="m7 21-4.3-4.3c-1-1-1-2.5 0-3.4l9.6-9.6c1-1 2.5-1 3.4 0l5.6 5.6c1 1 1 2.5 0 3.4L13 21"></path>
@@ -69,6 +69,8 @@ export const CRM_OPTIONS: readonly { id: string; name: string }[] = [
   `,
 })
 export class HistoryFilterBarComponent {
+  /** True while the parent is loading: blocks repeated Apply / Reset clicks from stacking up requests. */
+  @Input() busy = false;
   @Output() readonly apply = new EventEmitter<HistoryFilters>();
 
   readonly crmOptions = CRM_OPTIONS;

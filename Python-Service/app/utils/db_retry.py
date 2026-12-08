@@ -32,6 +32,8 @@ def is_transient_network_error(exc: Optional[BaseException]) -> bool:
             return True
         if isinstance(exc, OSError) and getattr(exc, "winerror", None) in TRANSIENT_WINERRORS:
             return True
+        if type(exc).__name__ == "AuthRetryableError":  # supabase-auth's wrapper for network failures
+            return True
         exc = exc.__cause__ or exc.__context__
     return False
 
