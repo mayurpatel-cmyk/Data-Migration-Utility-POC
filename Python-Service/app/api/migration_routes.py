@@ -51,6 +51,11 @@ from fastapi.responses import StreamingResponse
 import re
 
 from app.services.staging_cleanup_service import cleanup_stale_staging_databases, DEFAULT_MAX_AGE_HOURS
+from app.services.validation_session_access import (
+    set_validation_session_owner,
+    validation_session_is_owned,
+)
+from app.utils.csv_safety import spreadsheet_safe_header, spreadsheet_safe_row
 
 logger = logging.getLogger(__name__)
 
@@ -752,6 +757,11 @@ async def websocket_migration(ws: WebSocket):
                         await send_log(f"[{target_object}] Loaded {len(source_records)} records from CSV payload.")
                     elif session_id:
                         db_path = get_db_path(session_id)
+                        if not validation_session_is_owned(db_path, user_id):
+                            final_status = "failed"
+                            await send_log(f"[{target_object}] FATAL: Validation session not found or not owned by this user.", "Failed")
+                            await websocket.close()
+                            return
                         conn = sqlite3.connect(db_path)
                         cursor = conn.cursor()
                         cursor.execute("SELECT data FROM records WHERE is_valid = 1")
@@ -1193,7 +1203,7 @@ async def websocket_validate_stream(websocket: WebSocket):
         # --- RE-VALIDATION ROUTE ---
         if is_revalidation and session_id:
             db_path = get_db_path(session_id) 
-            if not os.path.exists(db_path):
+            if not validation_session_is_owned(db_path, user_id):
                 await websocket.send_json({"log": "Error: Staging session expired.", "status": "Validation Failed"})
                 await websocket.close()
                 return
@@ -1308,6 +1318,8 @@ async def websocket_validate_stream(websocket: WebSocket):
         conn = sqlite3.connect(db_path)
         conn.execute("CREATE TABLE IF NOT EXISTS records (id INTEGER PRIMARY KEY AUTOINCREMENT, is_valid BOOLEAN, data TEXT, errors TEXT)")
         conn.execute("CREATE TABLE IF NOT EXISTS session_meta (key TEXT PRIMARY KEY, value TEXT)")
+        set_validation_session_owner(conn, user_id)
+        conn.commit()
         
         aggregate_stats = {"total": 0, "valid": 0, "invalid": 0, "duplicates": 0}
         await send_log(f"System: Initializing Streaming Validation...", "Connecting")
@@ -1432,8 +1444,8 @@ async def websocket_validate_stream(websocket: WebSocket):
 async def download_validation_audit(session_id: str, type: str = 'valid', current_user = Depends(get_current_user)):
     db_path = get_db_path(session_id)
     
-    if not os.path.exists(db_path):
-        raise HTTPException(status_code=404, detail="Staging database not found or session expired.")
+    if not validation_session_is_owned(db_path, current_user.id):
+        raise HTTPException(status_code=404, detail="Validation session not found.")
 
     conn = sqlite3.connect(db_path)
     cursor = conn.cursor()
@@ -1463,8 +1475,8 @@ async def download_validation_audit(session_id: str, type: str = 'valid', curren
 
     output = io.StringIO()
     writer = csv.DictWriter(output, fieldnames=fieldnames)
-    writer.writeheader()
-    writer.writerows(all_records)
+    writer.writerow(spreadsheet_safe_header(fieldnames))
+    writer.writerows(spreadsheet_safe_row(record) for record in all_records)
     
     output.seek(0)
     

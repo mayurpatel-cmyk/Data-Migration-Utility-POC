@@ -23,6 +23,17 @@ This review found four security issues: one Critical, two High, and one Medium. 
 3. **OAuth state:** Create a cryptographically random, short-lived, single-use state value tied server-side to the initiating user and CRM side. Validate and consume it before exchanging the authorization code.
 4. **CSV export:** Neutralize spreadsheet formula prefixes in every exported untrusted cell (including values beginning with `=`, `+`, `-`, or `@`) and test the behavior for the supported spreadsheet applications.
 
+## Remediation status
+
+The four findings have been addressed in the current source:
+
+- Zoho callback token exchanges now use only the region recorded in server-side OAuth state; the callback's `accounts-server` parameter is ignored.
+- OAuth state for Salesforce, Zoho, Zendesk, and HubSpot is random, expires after ten minutes, is bound to the provider/user/side, and can be consumed only once.
+- Validation session ownership is recorded in the staging database and checked when listing sessions, revalidating, migrating staged records, and downloading audit reports. Legacy sessions without owner metadata fail closed and will not appear in the session list.
+- Backend audit/spool CSVs and frontend CSV downloads neutralize headers and cell values that could be interpreted as spreadsheet formulas.
+
+The OAuth state store uses a local SQLite file shared by workers on the same backend host. A deployment with multiple backend hosts must use a shared transactional state store or route each OAuth callback to the host that created the state; a local SQLite file is not a cross-host store.
+
 ## Certification and assurance
 
 This source review cannot confirm ISO 27001 certification or certify that the application is secure. ISO 27001 certification applies to an organization's Information Security Management System (ISMS), its defined scope, and audited operational evidence—not merely to source code. Certification requires independent assessment and evidence for organizational controls such as risk management, access reviews, incident response, asset and supplier management, secure development, monitoring, business continuity, training, and audit processes.

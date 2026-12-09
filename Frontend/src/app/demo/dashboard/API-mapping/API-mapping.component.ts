@@ -14,6 +14,7 @@ import { HttpClient } from '@angular/common/http';
 import { AuthService } from 'src/app/demo/Services/auth.service';
 import { CrmAuthService } from 'src/app/services/CrmAuthService.service';
 import { ConnectivityService } from 'src/app/services/connectivity.service';
+import { csvEscapeCell } from 'src/app/utils/csv-safety';
 import {
   CrmSide,
   getExpiredSidesFromError,
@@ -5584,7 +5585,7 @@ onReviewPanelDrag(event: MouseEvent): void {
     }
     const headers = Array.from(headerSet);
 
-    const parts: string[] = [headers.join(',') + '\n'];
+    const parts: string[] = [headers.map(csvEscapeCell).join(',') + '\n'];
     for (let i = 0; i < flat.length; i += CHUNK) {
       const lines: string[] = [];
       const end = Math.min(i + CHUNK, flat.length);
@@ -5597,7 +5598,7 @@ onReviewPanelDrag(event: MouseEvent): void {
               if (val !== null && typeof val === 'object') val = JSON.stringify(val);
               const stringVal = String(val !== undefined && val !== null ? val : '');
               if (/^\d{16,}$/.test(stringVal)) return `"\t${stringVal}"`;
-              return `"${stringVal.replace(/"/g, '""')}"`;
+              return csvEscapeCell(stringVal);
             })
             .join(',')
         );

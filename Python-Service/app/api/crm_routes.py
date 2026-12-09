@@ -4,13 +4,14 @@ import hashlib
 import urllib
 import urllib.parse
 import secrets
-from fastapi import APIRouter, Depends, HTTPException, Request
+from fastapi import APIRouter, Depends, HTTPException
 from fastapi.responses import RedirectResponse
 import httpx
 from app.api.dependencies.auth import get_current_user
 from app.services.crm_service import CrmService
 from app.utils.config import supabase
 from app.services.zendesk_common import normalize_subdomain
+from app.services.oauth_state_store import consume_oauth_state, create_oauth_state
 
 router = APIRouter()
 
@@ -44,26 +45,42 @@ ZOHO_REGIONS = {
     "cn": "https://accounts.zoho.com.cn"
 }
 
+
+def _new_oauth_state(provider: str, side: str, user_id: str, **context) -> str:
+    try:
+        return create_oauth_state(provider, str(user_id), side, context)
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+
 # =========================================================
 # 1. SALESFORCE ROUTING
 # =========================================================
 @router.get("/auth/salesforce/login")
 def get_salesforce_url(side: str, environment: str = "production", current_user = Depends(get_current_user)):
+    environment = environment.lower()
+    if environment not in ("production", "sandbox"):
+        raise HTTPException(status_code=400, detail="Environment must be 'production' or 'sandbox'.")
     domain = "test.salesforce.com" if environment.lower() == "sandbox" else "login.salesforce.com"
     
     code_verifier = secrets.token_urlsafe(64)
     sha256_hash = hashlib.sha256(code_verifier.encode('ascii')).digest()
     code_challenge = base64.urlsafe_b64encode(sha256_hash).decode('ascii').rstrip('=')
     
-    raw_state = f"{side}::{current_user.id}::{environment}::{code_verifier}"
-    encoded_state = base64.urlsafe_b64encode(raw_state.encode()).decode()
+    oauth_state = _new_oauth_state(
+        "salesforce",
+        side,
+        current_user.id,
+        environment=environment,
+        code_verifier=code_verifier,
+    )
     
     params = {
         "response_type": "code",
         "client_id": SF_CLIENT_ID,
         "redirect_uri": SF_REDIRECT_URI,
         "scope": "api refresh_token offline_access",
-        "state": encoded_state,
+        "state": oauth_state,
         "code_challenge": code_challenge,
         "code_challenge_method": "S256",
         "prompt": "login consent"
@@ -74,16 +91,14 @@ def get_salesforce_url(side: str, environment: str = "production", current_user 
 
 @router.get("/auth/salesforce/callback")
 async def salesforce_callback(code: str = None, state: str = None, error: str = None):
-    if error or not code:
+    state_data = consume_oauth_state(state or "", "salesforce")
+    if not state_data or error or not code:
         return RedirectResponse(url=f"{ANGULAR_FRONTEND_URL}/connection?status=error")
 
-    try:
-        decoded_bytes = base64.urlsafe_b64decode(state.encode())
-        side, user_id, environment, code_verifier = decoded_bytes.decode().split("::")
-    except Exception:
-        return RedirectResponse(url=f"{ANGULAR_FRONTEND_URL}/connection?status=error")
-
-    environment = (environment or "production").lower()
+    side = state_data["side"]
+    user_id = state_data["user_id"]
+    environment = state_data["environment"]
+    code_verifier = state_data["code_verifier"]
     domain = "test.salesforce.com" if environment == "sandbox" else "login.salesforce.com"
     token_url = f"https://{domain}/services/oauth2/token"
 
@@ -125,7 +140,10 @@ async def salesforce_callback(code: str = None, state: str = None, error: str = 
 # =========================================================
 @router.get("/auth/zoho/login")
 def get_zoho_url(side: str, region: str = "IN", current_user = Depends(get_current_user)):
-    custom_state = f"{side}::{current_user.id}::{region}"
+    region = (region or "us").lower()
+    if region not in ZOHO_REGIONS:
+        raise HTTPException(status_code=400, detail="Unsupported Zoho region.")
+    custom_state = _new_oauth_state("zoho", side, current_user.id, region=region)
 
     scopes = [
         "ZohoCRM.modules.ALL", 
@@ -146,19 +164,20 @@ def get_zoho_url(side: str, region: str = "IN", current_user = Depends(get_curre
         "state": custom_state
     }
     
-    accounts_base = ZOHO_REGIONS.get((region or "us").lower(), ZOHO_REGIONS["us"])
+    accounts_base = ZOHO_REGIONS[region]
     auth_url = f"{accounts_base}/oauth/v2/auth?{urllib.parse.urlencode(params)}"
     return {"url": auth_url}
 
 @router.get("/auth/zoho/callback")
-async def zoho_callback(code: str, state: str, request: Request):
-    try:
-        side, user_id, reg_key = state.split("::") 
-    except ValueError:
+async def zoho_callback(code: str = None, state: str = None, error: str = None):
+    state_data = consume_oauth_state(state or "", "zoho")
+    if not state_data or error or not code:
         return RedirectResponse(url=f"{ANGULAR_FRONTEND_URL}/connection?status=error")
 
-    base_accounts_url = ZOHO_REGIONS.get(reg_key.lower(), ZOHO_REGIONS["us"])
-    accounts_server = request.query_params.get("accounts-server", base_accounts_url)
+    side = state_data["side"]
+    user_id = state_data["user_id"]
+    reg_key = state_data["region"]
+    accounts_server = ZOHO_REGIONS[reg_key]
     
     async with httpx.AsyncClient() as client:
         response = await client.post(f"{accounts_server}/oauth/v2/token", data={
@@ -201,7 +220,7 @@ def get_zendesk_url(side: str, subdomain: str, current_user = Depends(get_curren
     except ValueError:
         raise HTTPException(status_code=400, detail="Enter your Zendesk subdomain (the 'acme' in acme.zendesk.com).")
 
-    custom_state = f"{side}::{current_user.id}::{subdomain}"
+    custom_state = _new_oauth_state("zendesk", side, current_user.id, subdomain=subdomain)
     
     params = {
         "response_type": "code",
@@ -216,10 +235,15 @@ def get_zendesk_url(side: str, subdomain: str, current_user = Depends(get_curren
     return {"url": auth_url}
 
 @router.get("/auth/zendesk/callback")
-async def zendesk_callback(code: str, state: str):
+async def zendesk_callback(code: str = None, state: str = None, error: str = None):
+    state_data = consume_oauth_state(state or "", "zendesk")
+    if not state_data or error or not code:
+        return RedirectResponse(url=f"{ANGULAR_FRONTEND_URL}/connection?status=error")
+
+    side = state_data["side"]
+    user_id = state_data["user_id"]
     try:
-        side, user_id, subdomain = state.split("::")
-        subdomain = normalize_subdomain(subdomain)   # never build a URL (that receives the client secret) from raw input
+        subdomain = normalize_subdomain(state_data["subdomain"])
     except ValueError:
         return RedirectResponse(url=f"{ANGULAR_FRONTEND_URL}/connection?status=error")
 
@@ -272,7 +296,7 @@ def get_hubspot_url(side: str, current_user = Depends(get_current_user)):
     HS_CLIENT_ID = os.getenv("HS_CLIENT_ID", "").strip()
     HS_REDIRECT_URI = os.getenv("HS_REDIRECT_URI", f"{FASTAPI_BACKEND_URL}/api/crm/auth/hubspot/callback")
 
-    custom_state = f"{side}::{current_user.id}"
+    custom_state = _new_oauth_state("hubspot", side, current_user.id)
 
     scopes = "crm.objects.contacts.read crm.objects.contacts.write crm.objects.companies.read crm.objects.companies.write crm.objects.deals.read crm.objects.deals.write tickets"
     params = {
@@ -289,11 +313,12 @@ def get_hubspot_url(side: str, current_user = Depends(get_current_user)):
     return {"url": auth_url}
 
 @router.get("/auth/hubspot/callback")
-async def hubspot_callback(code: str, state: str):
-    try:
-        side, user_id = state.split("::")
-    except ValueError:
+async def hubspot_callback(code: str = None, state: str = None, error: str = None):
+    state_data = consume_oauth_state(state or "", "hubspot")
+    if not state_data or error or not code:
         return RedirectResponse(url=f"{ANGULAR_FRONTEND_URL}/connection?status=error")
+    side = state_data["side"]
+    user_id = state_data["user_id"]
 
     HS_CLIENT_ID = os.getenv("HS_CLIENT_ID", "").strip()
     HS_CLIENT_SECRET = os.getenv("HS_CLIENT_SECRET", "").strip()

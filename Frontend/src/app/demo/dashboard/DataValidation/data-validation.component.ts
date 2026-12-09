@@ -13,6 +13,7 @@ import { MigrationService } from 'src/app/services/migration.service';
 import { DataTransferService } from 'src/app/services/data-transfer.service';
 import { AuthService } from '../../Services/auth.service';
 import { MappingApiService } from 'src/app/services/mapping-api.service';
+import { toSpreadsheetSafeCsv } from 'src/app/utils/csv-safety';
 
 interface ValidationJob {
   sheetName: string;
@@ -1239,8 +1240,7 @@ export class DataValidationComponent implements OnInit, OnDestroy {
       return;
     }
 
-    const worksheet = utils.json_to_sheet(allDuplicates);
-    const csvOutput = utils.sheet_to_csv(worksheet);
+    const csvOutput = toSpreadsheetSafeCsv(allDuplicates);
     const blob = new Blob([csvOutput], { type: 'text/csv;charset=utf-8;' });
     const link = document.createElement('a');
     link.href = window.URL.createObjectURL(blob);
@@ -1338,8 +1338,7 @@ export class DataValidationComponent implements OnInit, OnDestroy {
 
     if (allErrors.length === 0) return;
 
-    const worksheet = utils.json_to_sheet(allErrors);
-    const csvOutput = utils.sheet_to_csv(worksheet);
+    const csvOutput = toSpreadsheetSafeCsv(allErrors);
     const blob = new Blob([csvOutput], { type: 'text/csv;charset=utf-8;' });
     const link = document.createElement('a');
     link.href = window.URL.createObjectURL(blob);

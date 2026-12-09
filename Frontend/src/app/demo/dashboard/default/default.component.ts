@@ -11,6 +11,7 @@ import { AuthService } from '../../Services/auth.service';
 import { ActivatedRoute, Router } from '@angular/router';
 import { DataTransferService } from 'src/app/services/data-transfer.service';
 import { MappingApiService } from 'src/app/services/mapping-api.service';
+import { csvEscapeCell, toSpreadsheetSafeCsv } from 'src/app/utils/csv-safety';
 
 interface MappingMeta {
   csvField: string;
@@ -1645,12 +1646,18 @@ export class DefaultComponent implements OnInit, OnDestroy {
       const activeMappings = job.mappings.filter((m) => m.sfField && m.sfField !== '');
 
       activeMappings.forEach((m) => {
-        const safeCsvCol = `"${m.csvField.replace(/"/g, '""')}"`;
-        const safeSfField = `"${m.sfField.replace(/"/g, '""')}"`;
         const relation = m.type === 'reference' && m.relationalExtIdField ? `Linked via ${m.relationalExtIdField}` : 'N/A';
         const safeExtId = job.targetExtIdField || 'N/A';
 
-        csvContent += `"${job.targetObject}","${job.sheetName}","${job.operationMode}","${safeExtId}",${safeCsvCol},${safeSfField},"${relation}"\n`;
+        csvContent += `${[
+          job.targetObject,
+          job.sheetName,
+          job.operationMode,
+          safeExtId,
+          m.csvField,
+          m.sfField,
+          relation
+        ].map(csvEscapeCell).join(',')}\n`;
       });
     });
 
@@ -1939,8 +1946,7 @@ export class DefaultComponent implements OnInit, OnDestroy {
   }
 
   downloadSuccessLog() {
-    const worksheet = utils.json_to_sheet(this.successfulRecords);
-    const csvOutput = utils.sheet_to_csv(worksheet);
+    const csvOutput = toSpreadsheetSafeCsv(this.successfulRecords);
     this.saveAsCsv(csvOutput, 'success_log');
   }
 
@@ -1950,8 +1956,7 @@ export class DefaultComponent implements OnInit, OnDestroy {
       ...f.record
     }));
 
-    const worksheet = utils.json_to_sheet(report);
-    const csvOutput = utils.sheet_to_csv(worksheet);
+    const csvOutput = toSpreadsheetSafeCsv(report);
     this.saveAsCsv(csvOutput, 'error_log');
   }
 

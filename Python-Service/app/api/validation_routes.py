@@ -6,6 +6,7 @@ import pandas as pd
 from openpyxl import load_workbook
 from fastapi import APIRouter, File, UploadFile, Form, HTTPException, Request, Depends
 from app.services.validator_service import process_validation_batch
+from app.services.validation_session_access import validation_session_is_owned
 from app.api.dependencies.auth import get_current_user
 import glob
 from datetime import datetime
@@ -226,17 +227,7 @@ async def revalidate_batch_json(request: Request):
 # ==========================================
 @router.get("/api/validation/sessions")
 async def get_active_sessions(current_user = Depends(get_current_user)):
-    """Scans the staging folder and returns a list of recoverable validation sessions.
-
-    NOTE: staging .db files are organized on disk as {crm}/{object}/{session_id}.db
-    with no user_id anywhere in that path, so this can only require *that you're
-    logged in* -- it still can't tell one authenticated user's sessions apart from
-    another's. Closing that fully needs a small schema addition (a
-    validation_sessions table mapping session_id -> user_id, written at session
-    creation time in migration_routes.py) so this endpoint -- and the audit
-    download/revalidation routes -- can filter to sessions the caller actually
-    owns instead of just requiring *a* valid login.
-    """
+    """Return only recoverable validation sessions owned by the authenticated user."""
     base_dir = os.path.join(os.getcwd(), "SureShift_staging_databases")
     sessions = []
     
@@ -244,6 +235,8 @@ async def get_active_sessions(current_user = Depends(get_current_user)):
         return {"sessions": sessions}
     
     for filepath in glob.glob(f"{base_dir}/*/*/*.db"):
+        if not validation_session_is_owned(filepath, current_user.id):
+            continue
         filename = os.path.basename(filepath)
         session_id = filename.replace('.db', '')
         parts = session_id.split('_')

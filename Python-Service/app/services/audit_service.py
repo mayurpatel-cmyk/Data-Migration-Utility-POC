@@ -12,6 +12,7 @@ from typing import Callable, Iterable, Iterator, Optional
 from fpdf import FPDF
 from app.utils.config import supabase, make_client
 from app.utils.db_retry import call_with_retry, execute_with_retry, is_transient_network_error
+from app.utils.csv_safety import spreadsheet_safe_header, spreadsheet_safe_row
 
 logger = logging.getLogger(__name__)
 
@@ -268,8 +269,8 @@ class AuditService:
 
         with open(tmp_path, "w", newline="", encoding="utf-8-sig") as f:
             writer = csv.DictWriter(f, fieldnames=fieldnames, quoting=csv.QUOTE_MINIMAL)
-            writer.writeheader()
-            writer.writerows(rows)
+            writer.writerow(spreadsheet_safe_header(fieldnames))
+            writer.writerows(spreadsheet_safe_row(row) for row in rows)
 
         try:
             url = AuditService._upload_file(
@@ -328,9 +329,9 @@ class AuditService:
         try:
             with open(tmp_path, "w", newline="", encoding="utf-8-sig") as f:
                 writer = csv.DictWriter(f, fieldnames=columns, quoting=csv.QUOTE_MINIMAL, restval="")
-                writer.writeheader()
+                writer.writerow(spreadsheet_safe_header(columns))
                 for row in rows_factory():
-                    writer.writerow(row)
+                    writer.writerow(spreadsheet_safe_row(row))
             return AuditService._upload_file(
                 tmp_path, storage_path,
                 content_type="text/csv; charset=utf-8",
@@ -348,8 +349,8 @@ class AuditService:
     def _write_csv(rows: list, fieldnames: list, path: str) -> None:
         with open(path, "w", newline="", encoding="utf-8-sig") as f:
             writer = csv.DictWriter(f, fieldnames=fieldnames, quoting=csv.QUOTE_MINIMAL)
-            writer.writeheader()
-            writer.writerows(rows)
+            writer.writerow(spreadsheet_safe_header(fieldnames))
+            writer.writerows(spreadsheet_safe_row(row) for row in rows)
 
     @staticmethod
     def _is_missing_column_error(exc: Exception) -> bool:
