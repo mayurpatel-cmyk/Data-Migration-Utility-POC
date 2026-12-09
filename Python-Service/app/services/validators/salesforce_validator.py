@@ -141,7 +141,7 @@ class SalesforceValidator:
                 invalid_duplicates = is_col_duplicate & ~is_empty
 
                 if invalid_duplicates.any():
-                    df.loc[invalid_duplicates, '_errors'] += f"[{csv_col}: Duplicate value found inside the CSV. This field must be Unique.] "
+                    df.loc[invalid_duplicates, '_errors'] += f"[{csv_col}: Duplicate value found inside the source. This field must be Unique.] "
                     valid_mask &= ~invalid_duplicates
 
             is_calculated = field_rules.get('calculated', False)
