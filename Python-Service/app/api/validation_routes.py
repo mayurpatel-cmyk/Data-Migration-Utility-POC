@@ -4,15 +4,99 @@ import tempfile
 import shutil
 import pandas as pd
 from openpyxl import load_workbook
-from fastapi import APIRouter, File, UploadFile, Form, HTTPException, Request, Depends
+from fastapi import APIRouter, File, UploadFile, Form, HTTPException, Request, Depends, Query
+from fastapi.responses import StreamingResponse
+from starlette.concurrency import run_in_threadpool
 from app.services.validator_service import process_validation_batch
 from app.services.validation_session_access import validation_session_is_owned
+from app.services.file_validation_service import (
+    export_results,
+    get_export_filename,
+    get_invalid_page,
+    revalidate_records,
+    stage_validation_upload,
+    validate_staged_file,
+)
 from app.api.dependencies.auth import get_current_user
 import glob
 from datetime import datetime
 
 router = APIRouter()
 
+
+@router.post("/api/python/validate-staged")
+async def validate_staged_batch(request: Request, current_user=Depends(get_current_user)):
+    try:
+        payload = await request.json()
+    except (json.JSONDecodeError, UnicodeDecodeError):
+        raise HTTPException(status_code=400, detail="Invalid validation request.")
+    if not isinstance(payload, dict):
+        raise HTTPException(status_code=400, detail="Validation request must be an object.")
+
+    file_id = payload.get("fileId")
+    config = payload.get("config")
+    if not isinstance(config, dict):
+        raise HTTPException(status_code=400, detail="Invalid validation configuration.")
+
+    try:
+        return await run_in_threadpool(validate_staged_file, str(current_user.id), file_id, config)
+    except HTTPException:
+        raise
+    except (OSError, ValueError, json.JSONDecodeError) as exc:
+        raise HTTPException(status_code=400, detail=f"Could not validate the uploaded file: {exc}")
+
+
+@router.get("/api/python/validation/{validation_id}/invalid-records")
+async def get_invalid_validation_records(
+    validation_id: str,
+    offset: int = Query(0, ge=0),
+    limit: int = Query(50, ge=1, le=200),
+    current_user=Depends(get_current_user),
+):
+    return get_invalid_page(str(current_user.id), validation_id, offset, limit)
+
+
+@router.post("/api/python/validation/{validation_id}/revalidate")
+async def revalidate_staged_records(
+    validation_id: str,
+    request: Request,
+    current_user=Depends(get_current_user),
+):
+    try:
+        payload = await request.json()
+    except (json.JSONDecodeError, UnicodeDecodeError):
+        raise HTTPException(status_code=400, detail="Invalid re-validation request.")
+    if not isinstance(payload, dict):
+        raise HTTPException(status_code=400, detail="Re-validation request must be an object.")
+    records = payload.get("records")
+    if not isinstance(records, list) or not records:
+        raise HTTPException(status_code=400, detail="At least one edited record is required.")
+    if len(records) > 200:
+        raise HTTPException(status_code=400, detail="Re-validation is limited to 200 records per request.")
+    try:
+        return revalidate_records(str(current_user.id), validation_id, records)
+    except HTTPException:
+        raise
+    except (OSError, ValueError, json.JSONDecodeError) as exc:
+        raise HTTPException(status_code=400, detail=f"Could not re-validate the edited records: {exc}")
+
+
+@router.get("/api/python/validation/{validation_id}/export/{state}")
+async def export_validation_results(
+    validation_id: str,
+    state: str,
+    current_user=Depends(get_current_user),
+):
+    if state not in ("valid", "invalid", "duplicates"):
+        raise HTTPException(status_code=400, detail="Unsupported validation export state.")
+    content = export_results(str(current_user.id), validation_id, state)
+    return StreamingResponse(
+        content,
+        media_type="text/csv; charset=utf-8",
+        headers={
+            "Content-Disposition": f'attachment; filename="{get_export_filename(str(current_user.id), validation_id, state)}"'
+        },
+    )
 # ==========================================
 # ROUTE 1: FAST HEADER EXTRACTION (CSV/EXCEL)
 # ==========================================
@@ -77,123 +161,22 @@ async def validate_batch(
         payload = json.loads(config)
     except json.JSONDecodeError:
         raise HTTPException(status_code=400, detail="Invalid configuration format")
-
-    mappings = payload.get("mappings", [])
-    dedupe_key = payload.get("dedupeKey", "")
-    sheet_name = payload.get("sheetName", "")
-    sf_rules = payload.get("sfRules", {})
-    date_format = payload.get("dateFormat", "")
-    
-    # ---  1: Extract Dynamic CRM ---
-    target_crm = payload.get("targetCrmId", "salesforce")
-
-    ext = os.path.splitext(file.filename)[1].lower()
-
-    temp_file = tempfile.NamedTemporaryFile(delete=False, suffix=ext)
-    temp_file_name = temp_file.name
-    temp_file.close()
+    if not isinstance(payload, dict):
+        raise HTTPException(status_code=400, detail="Validation configuration must be an object.")
 
     try:
-        with open(temp_file_name, "wb") as buffer:
-            shutil.copyfileobj(file.file, buffer)
-
-        total_count, total_valid, total_invalid_count, total_duplicates = 0, 0, 0, 0
-        all_invalid_records, all_valid_records = [], []
-
-        if ext == '.csv':
-            chunk_iterator = pd.read_csv(temp_file_name, chunksize=10000)
-            
-            for chunk_df in chunk_iterator:
-                chunk_df = chunk_df.astype(object).where(pd.notna(chunk_df), None)
-                chunk_records = chunk_df.to_dict(orient="records")
-                
-                # --- 2: Pass target_rules and target_crm to the processor ---
-                result = process_validation_batch(
-                    records=chunk_records, mappings=mappings, dedupe_key=dedupe_key,  
-                    target_rules=sf_rules, date_format=date_format, target_crm=target_crm
-                )
-                
-                total_count += result["stats"]["total"]
-                total_valid += result["stats"]["valid"]
-                total_invalid_count += result["stats"]["invalid"]
-                total_duplicates += result["stats"]["duplicates"]
-                all_invalid_records.extend(result["invalidRecords"])
-                all_valid_records.extend(result["validRecords"])
-
-        elif ext in ['.xlsx', '.xls']:
-            wb = load_workbook(temp_file_name, read_only=True, data_only=True)
-            ws = wb[sheet_name] if sheet_name in wb.sheetnames else wb.active
-            
-            rows_iter = ws.iter_rows(values_only=True)
-            headers_raw = next(rows_iter, [])
-            headers = [str(h) if h is not None else f"Unnamed_{i}" for i, h in enumerate(headers_raw)]
-
-            chunk_records = []
-            
-            for row in rows_iter:
-                if not any(row): continue 
-                
-                chunk_records.append(dict(zip(headers, row)))
-                
-                if len(chunk_records) == 10000:
-                    chunk_df = pd.DataFrame(chunk_records)
-                    chunk_df = chunk_df.astype(object).where(pd.notna(chunk_df), None)
-                    
-                    # --- 3: Pass target_rules and target_crm to the processor ---
-                    result = process_validation_batch(
-                        records=chunk_df.to_dict(orient="records"), mappings=mappings, dedupe_key=dedupe_key,  
-                        target_rules=sf_rules, date_format=date_format, target_crm=target_crm
-                    )
-                    
-                    total_count += result["stats"]["total"]
-                    total_valid += result["stats"]["valid"]
-                    total_invalid_count += result["stats"]["invalid"]
-                    total_duplicates += result["stats"]["duplicates"]
-                    all_invalid_records.extend(result["invalidRecords"])
-                    all_valid_records.extend(result["validRecords"])
-                    
-                    chunk_records = []
-            
-            if chunk_records:
-                chunk_df = pd.DataFrame(chunk_records)
-                chunk_df = chunk_df.astype(object).where(pd.notna(chunk_df), None)
-                
-                # --- 4: Pass target_rules and target_crm to the processor ---
-                result = process_validation_batch(
-                    records=chunk_df.to_dict(orient="records"), mappings=mappings, dedupe_key=dedupe_key,  
-                    target_rules=sf_rules, date_format=date_format, target_crm=target_crm
-                )
-                
-                total_count += result["stats"]["total"]
-                total_valid += result["stats"]["valid"]
-                total_invalid_count += result["stats"]["invalid"]
-                total_duplicates += result["stats"]["duplicates"]
-                all_invalid_records.extend(result["invalidRecords"])
-                all_valid_records.extend(result["validRecords"])
-                
-            wb.close()
-
-        return {
-            "stats": {
-                "total": total_count,
-                "valid": total_valid,
-                "invalid": total_invalid_count,
-                "duplicates": total_duplicates
-            },
-            "invalidRecords": all_invalid_records,
-            "validRecords": all_valid_records
-        }
-
-    except Exception as e:
-        raise HTTPException(status_code=500, detail=str(e))
-        
+        file_id = await stage_validation_upload(
+            str(current_user.id),
+            file.filename or "",
+            file.read,
+        )
+        return await run_in_threadpool(validate_staged_file, str(current_user.id), file_id, payload)
+    except HTTPException:
+        raise
+    except (OSError, ValueError, json.JSONDecodeError) as exc:
+        raise HTTPException(status_code=400, detail=f"Could not validate the uploaded file: {exc}")
     finally:
         file.file.close()
-        if os.path.exists(temp_file_name):
-            try:
-                os.remove(temp_file_name)
-            except PermissionError:
-                pass
 
 
 # ==========================================

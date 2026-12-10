@@ -321,6 +321,18 @@
           <label class="form-label fw-bold">1. Upload Raw Data (.csv, .xlsx)</label>
           <input type="file" class="form-control border-primary" accept=".csv, .xlsx" (change)="onFileSelected($event)">
 
+          @if (isStagingFile) {
+          <div class="mt-2" role="status" aria-live="polite">
+            <div class="d-flex justify-content-between small text-muted mb-1">
+              <span>Uploading file for server-side processing</span><span>{{ fileUploadProgress }}%</span>
+            </div>
+            <div class="progress" style="height: 6px;">
+              <div class="progress-bar" role="progressbar" [style.width.%]="fileUploadProgress"
+                [attr.aria-valuenow]="fileUploadProgress" aria-valuemin="0" aria-valuemax="100"></div>
+            </div>
+          </div>
+          }
+
           @if (selectedFile && selectedFile.name.endsWith('.xlsx') && selectedFile.size > 50000000) {
              <div class="text-warning small mt-2 fw-bold d-flex align-items-center gap-1">
                <i class="feather icon-alert-triangle"></i> Excel > 50MB detected. CSV processes faster!
@@ -783,7 +795,14 @@
                   @if (job.status === 'pending') { <span class="badge bg-secondary">Pending</span> }
                   @if (job.status === 'validating') { <span class="badge bg-info text-dark"><span class="spinner-border spinner-border-sm me-1" style="width: 10px; height: 10px;"></span> Running...</span> }
                   @if (job.status === 'done') { <span class="badge bg-success"><i class="feather icon-check"></i> Done</span> }
-                  @if (job.status === 'error') { <span class="badge bg-danger"><i class="feather icon-x"></i> Failed</span> }
+                  @if (job.status === 'error') {
+                  <span class="badge bg-danger"><i class="feather icon-x"></i> Failed</span>
+                  @if (job.errorMessage) {
+                  <div class="small text-danger mt-1 text-start" style="max-width: 360px; overflow-wrap: anywhere;">
+                    {{ job.errorMessage }}
+                  </div>
+                  }
+                  }
                 </td>
                 <td class="text-end">
                   <div class="d-flex justify-content-end align-items-center gap-2">
@@ -807,8 +826,10 @@
 
         <div class="text-end">
           <button class="btn btn-primary btn-lg shadow d-flex align-items-center gap-2 ms-auto"
-            [disabled]="isValidating" (click)="runValidationQueue()">
-            @if (isValidating) {
+            [disabled]="isValidating || isStagingFile || !stagedFileId" (click)="runValidationQueue()">
+            @if (isStagingFile) {
+            <span class="spinner-border spinner-border-sm"></span> Uploading File...
+            } @else if (isValidating) {
             <span class="spinner-border spinner-border-sm"></span> Processing Batch...
             } @else {
             <i class="feather icon-zap"></i> Run Validation
@@ -872,9 +893,9 @@
             <i class="feather icon-filter text-primary"></i>
             <label class="fw-bold small mb-0 text-nowrap">Select Object:</label>
             <select class="form-select form-select-sm border-primary" style="min-width: 200px;"
-              [(ngModel)]="selectedErrorJobIndex" (change)="errorCurrentPage = 1">
+              [(ngModel)]="selectedErrorJobIndex" (change)="selectErrorJob(selectedErrorJobIndex)">
               @for (item of errorJobs; track item.index) {
-              <option [ngValue]="item.index">{{ item.job.targetObject }} ({{ item.job.results.invalidRecords.length }}
+              <option [ngValue]="item.index">{{ item.job.targetObject }} ({{ item.job.results.stats.invalid }}
                 Errors)</option>
               }
             </select>
@@ -886,7 +907,7 @@
           <div class="card-header bg-danger-subtle d-flex justify-content-between align-items-center py-2">
             <h6 class="m-0 text-danger-emphasis fw-bold d-flex align-items-center gap-2">
               <i class="feather icon-box"></i> {{ selectedJob.targetObject }}
-              <span class="badge bg-danger rounded-pill">{{ selectedJob.results.invalidRecords.length }} Total
+              <span class="badge bg-danger rounded-pill">{{ selectedJob.results.stats.invalid }} Total
                 Errors</span>
             </h6>
 
@@ -930,7 +951,7 @@
                       <div class="input-group input-group-sm mt-2 shadow-sm">
                         <input type="text" class="form-control border-danger-subtle" placeholder="Fix all {{mapping.csvField}}..."
                                [(ngModel)]="mapping.massUpdateValue">
-                        <button class="btn btn-danger px-2" type="button" title="Apply to all error rows"
+                        <button class="btn btn-danger px-2" type="button" title="Apply to visible error rows"
                                 (click)="applyMassUpdate(selectedJob, mapping.csvField, mapping.massUpdateValue); mapping.massUpdateValue = ''">
                           <strong>&#8629;</strong>
 
@@ -987,7 +1008,7 @@
           <span class="small text-muted fw-bold ms-2">
             Showing <span class="text-dark">{{ (errorCurrentPage - 1) * errorPageSize + 1 }}</span> to <span
               class="text-dark">{{ currentErrorMaxBound }}</span> of <span class="text-dark">{{
-              selectedJob.results.invalidRecords.length }}</span> entries
+              selectedJob.results.stats.invalid }}</span> entries
           </span>
 
           <div class="btn-group shadow-sm">
@@ -1039,7 +1060,7 @@
           @if (aggregateStats.valid > 0) {
           <button class="btn btn-outline-success shadow-sm d-flex align-items-center gap-2"
             (click)="downloadCleanData()">
-            <i class="feather icon-download-cloud"></i> Multi-Sheet Processed Data
+            <i class="feather icon-download-cloud"></i> Download Processed CSV Files
           </button>
           }
         </div>

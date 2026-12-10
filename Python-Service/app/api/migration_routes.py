@@ -1,10 +1,12 @@
 import asyncio
 import inspect
+import hashlib
 import httpx
 import traceback
 import logging
 import time
-from fastapi import APIRouter, WebSocket, WebSocketDisconnect, HTTPException, Depends
+import zipfile
+from fastapi import APIRouter, WebSocket, WebSocketDisconnect, HTTPException, Depends, File, UploadFile
 from app.api.dependencies.auth import get_current_user, get_user_from_token
 from app.services.validator_service import process_validation_batch
 from app.utils.config import supabase
@@ -13,6 +15,8 @@ from app.services.crm_query_service import CrmQueryService
 import math
 import csv
 from fpdf import FPDF
+from openpyxl import load_workbook
+from openpyxl.utils.exceptions import InvalidFileException
 from app.services.migrators.salesforce_migrator import SalesforceMigrator
 from app.services.migrators.zoho_migrator import ZohoMigrator
 from app.services.migrators.zendesk_migrator import ZendeskMigrator
@@ -56,12 +60,15 @@ from app.services.validation_session_access import (
     set_validation_session_owner,
     validation_session_is_owned,
 )
-from app.utils.csv_safety import spreadsheet_safe_header, spreadsheet_safe_row
+from app.utils.csv_safety import normalize_spreadsheet_headers, spreadsheet_safe_header, spreadsheet_safe_row
 
 logger = logging.getLogger(__name__)
 
 router = APIRouter()
 BASE_STAGING_DIR = os.path.join(os.getcwd(), "SureShift_staging_databases")
+BASE_MIGRATION_UPLOAD_DIR = os.path.join(BASE_STAGING_DIR, "migration_uploads")
+MAX_MIGRATION_UPLOAD_BYTES = int(os.getenv("SURESHIFT_MAX_MIGRATION_UPLOAD_BYTES", str(2 * 1024 * 1024 * 1024)))
+MIGRATION_UPLOAD_CHUNK_BYTES = 1024 * 1024
 
 MIGRATORS = {
     "salesforce": SalesforceMigrator(),
@@ -82,6 +89,177 @@ def _require_valid_session_id(session_id: str) -> str:
     if not session_id or not _SESSION_ID_RE.fullmatch(session_id):
         raise HTTPException(status_code=400, detail="Invalid session ID.")
     return session_id
+
+
+def _migration_upload_dir(user_id: str) -> str:
+    user_key = hashlib.sha256(str(user_id).encode("utf-8")).hexdigest()
+    return os.path.join(BASE_MIGRATION_UPLOAD_DIR, user_key)
+
+
+def _migration_upload_paths(user_id: str, upload_id: str) -> tuple[str, str]:
+    if not re.fullmatch(r"[a-f0-9]{32}", upload_id or ""):
+        raise HTTPException(status_code=400, detail="Invalid uploaded file reference.")
+    upload_dir = _migration_upload_dir(user_id)
+    meta_path = os.path.join(upload_dir, f"{upload_id}.json")
+    if not os.path.isfile(meta_path):
+        raise HTTPException(status_code=404, detail="Uploaded file was not found or has expired.")
+    try:
+        with open(meta_path, "r", encoding="utf-8") as meta_file:
+            metadata = json.load(meta_file)
+    except (OSError, json.JSONDecodeError):
+        raise HTTPException(status_code=410, detail="Uploaded file metadata is unavailable.")
+    extension = metadata.get("extension")
+    if extension not in (".csv", ".xlsx"):
+        raise HTTPException(status_code=410, detail="Uploaded file format is unavailable.")
+    file_path = os.path.join(upload_dir, f"{upload_id}{extension}")
+    if not os.path.isfile(file_path):
+        raise HTTPException(status_code=404, detail="Uploaded file was not found or has expired.")
+    os.utime(meta_path, None)
+    os.utime(file_path, None)
+    return file_path, extension
+
+
+def _inspect_migration_file(file_path: str, extension: str) -> dict:
+    headers_map = {}
+    sample_rows = {}
+    row_counts = {}
+
+    def is_empty_row(row):
+        return not any(value is not None and str(value).strip() for value in row)
+
+    if extension == ".csv":
+        with open(file_path, "r", encoding="utf-8-sig", newline="") as source:
+            rows = csv.reader(source)
+            raw_headers = next(rows, None)
+            if not raw_headers:
+                raise HTTPException(status_code=400, detail="The CSV file is empty or has no header row.")
+            headers = normalize_spreadsheet_headers(raw_headers)
+            samples = []
+            for row in rows:
+                if is_empty_row(row):
+                    continue
+                if len(samples) < 5:
+                    samples.append({header: row[index] if index < len(row) else None for index, header in enumerate(headers)})
+                if len(samples) == 5:
+                    break
+            headers_map["Sheet1"] = headers
+            sample_rows["Sheet1"] = samples
+            row_counts["Sheet1"] = None
+        sheets = ["Sheet1"]
+    else:
+        workbook = load_workbook(file_path, read_only=True, data_only=True)
+        try:
+            sheets = workbook.sheetnames
+            for sheet_name in sheets:
+                worksheet = workbook[sheet_name]
+                rows = worksheet.iter_rows(values_only=True)
+                raw_headers = next(rows, ())
+                headers = normalize_spreadsheet_headers(raw_headers)
+                samples = []
+                for row in rows:
+                    if is_empty_row(row):
+                        continue
+                    if len(samples) < 5:
+                        samples.append({header: row[index] if index < len(row) else None for index, header in enumerate(headers)})
+                    if len(samples) == 5:
+                        break
+                headers_map[sheet_name] = headers
+                sample_rows[sheet_name] = samples
+                row_counts[sheet_name] = None
+        finally:
+            workbook.close()
+    return {
+        "sheets": sheets,
+        "headersMap": headers_map,
+        "sampleRows": sample_rows,
+        "rowCounts": row_counts,
+    }
+
+
+def _read_migration_file_rows(file_path: str, extension: str, sheet_name: str) -> list:
+    """Read the selected staged sheet on the server; the browser never sends row JSON."""
+    records = []
+
+    def append_row(headers, row):
+        if not any(value is not None and str(value).strip() for value in row):
+            return
+        records.append({
+            header: row[index] if index < len(row) else None
+            for index, header in enumerate(headers)
+        })
+
+    if extension == ".csv":
+        with open(file_path, "r", encoding="utf-8-sig", newline="") as source:
+            rows = csv.reader(source)
+            headers = next(rows, None)
+            if not headers:
+                raise ValueError("The CSV file is empty or has no header row.")
+            headers = normalize_spreadsheet_headers(headers)
+            for row in rows:
+                append_row(headers, row)
+        return records
+
+    workbook = load_workbook(file_path, read_only=True, data_only=True)
+    try:
+        if sheet_name not in workbook.sheetnames:
+            raise ValueError(f"Sheet '{sheet_name}' was not found in the uploaded workbook.")
+        rows = workbook[sheet_name].iter_rows(values_only=True)
+        raw_headers = next(rows, ())
+        headers = normalize_spreadsheet_headers(raw_headers)
+        for row in rows:
+            append_row(headers, row)
+    finally:
+        workbook.close()
+    return records
+
+
+@router.post("/api/migration/upload")
+async def upload_migration_file(file: UploadFile = File(...), current_user=Depends(get_current_user)):
+    extension = os.path.splitext(file.filename or "")[1].lower()
+    if extension not in (".csv", ".xlsx"):
+        raise HTTPException(status_code=400, detail="Upload a UTF-8 CSV or .xlsx file. Legacy .xls files are not supported.")
+
+    upload_id = uuid.uuid4().hex
+    upload_dir = _migration_upload_dir(current_user.id)
+    os.makedirs(upload_dir, exist_ok=True)
+    file_path = os.path.join(upload_dir, f"{upload_id}{extension}")
+    metadata_path = os.path.join(upload_dir, f"{upload_id}.json")
+    size_bytes = 0
+
+    try:
+        with open(file_path, "wb") as target:
+            while True:
+                chunk = await file.read(MIGRATION_UPLOAD_CHUNK_BYTES)
+                if not chunk:
+                    break
+                size_bytes += len(chunk)
+                if size_bytes > MAX_MIGRATION_UPLOAD_BYTES:
+                    raise HTTPException(
+                        status_code=413,
+                        detail=f"File exceeds the {MAX_MIGRATION_UPLOAD_BYTES // (1024 * 1024)} MB upload limit.",
+                    )
+                target.write(chunk)
+
+        inspected = _inspect_migration_file(file_path, extension)
+        metadata = {
+            "extension": extension,
+            "originalName": os.path.basename(file.filename or f"upload{extension}"),
+            "sizeBytes": size_bytes,
+            "createdAt": time.time(),
+        }
+        with open(metadata_path, "w", encoding="utf-8") as meta_file:
+            json.dump(metadata, meta_file)
+        return {"fileId": upload_id, **metadata, **inspected}
+    except HTTPException:
+        for path in (file_path, metadata_path):
+            if os.path.exists(path):
+                os.remove(path)
+        raise
+    except (UnicodeDecodeError, OSError, ValueError, csv.Error, zipfile.BadZipFile, InvalidFileException) as exc:
+        for path in (file_path, metadata_path):
+            if os.path.exists(path):
+                os.remove(path)
+        raise HTTPException(status_code=400, detail=f"Could not read the uploaded file: {exc}")
 
 # ==========================================
 # CRM SESSION EXPIRY (shared by both websockets)
@@ -758,9 +936,35 @@ async def websocket_migration(ws: WebSocket):
                     source_records, actual_query_used = [], None
                     session_id = job.get("sessionId")
                     if source_crm == "csv":
-                        source_records = store.get_csv_rows(job_index)
-                        source_mode = "CSV Upload"
-                        await send_log(f"[{target_object}] Loaded {len(source_records)} records from CSV payload.")
+                        upload_id = job.get("sourceFileId")
+                        if upload_id:
+                            try:
+                                upload_path, upload_extension = _migration_upload_paths(user_id, str(upload_id))
+                                await send_log(f"[{target_object}] Reading the staged file on the server...")
+                                source_records = await _run_blocking_with_heartbeat(
+                                    websocket,
+                                    _read_migration_file_rows,
+                                    f"[{target_object}] Still reading the staged file...",
+                                    interval=5.0,
+                                    file_path=upload_path,
+                                    extension=upload_extension,
+                                    sheet_name=str(job.get("sheetName") or "Sheet1"),
+                                )
+                            except (HTTPException, OSError, ValueError) as exc:
+                                final_status = "failed"
+                                detail = exc.detail if isinstance(exc, HTTPException) else str(exc)
+                                await websocket.send_json({
+                                    "log": f"[{target_object}] FATAL: Could not read the staged upload: {detail}",
+                                    "status": "Failed",
+                                })
+                                await websocket.close()
+                                return
+                            source_mode = "Staged CSV/XLSX Upload"
+                            await send_log(f"[{target_object}] Loaded {len(source_records):,} records from the staged file.")
+                        else:
+                            source_records = store.get_csv_rows(job_index)
+                            source_mode = "CSV Upload"
+                            await send_log(f"[{target_object}] Loaded {len(source_records):,} records from CSV payload.")
                     elif session_id:
                         db_path = get_db_path(session_id)
                         if not validation_session_is_owned(db_path, user_id):
@@ -1102,18 +1306,29 @@ async def websocket_migration(ws: WebSocket):
             final_status = "completed"
             store.clear_stop_reason()
             store.set_status("completed")
-            await websocket.send_json({
+            large_file_run = any(q.get("sourceFileId") for q in execution_queue)
+            final_message = {
                 "status": "Finished",
                 "log": f"Migration completed! {len(safe_success_data)} records successful, "
                        f"{len(formatted_skipped)} skipped (no match), {len(formatted_errors)} failed.",
-                "successData": safe_success_data,
-                "errorData": formatted_errors,
-                "skippedData": formatted_skipped,
                 "reportUrls": report_urls,
                 "runId": store.run_id,
                 "retryable": len(formatted_errors) > 0 or store.file_failure_total() > 0,
                 "retrySummary": retry_summary,
-            })
+            }
+            if large_file_run:
+                final_message["resultCounts"] = {
+                    "success": len(safe_success_data),
+                    "failed": len(formatted_errors),
+                    "skipped": len(formatted_skipped),
+                }
+            else:
+                final_message.update({
+                    "successData": safe_success_data,
+                    "errorData": formatted_errors,
+                    "skippedData": formatted_skipped,
+                })
+            await websocket.send_json(final_message)
         await websocket.close()
 
     except DiskSpaceLow as e:

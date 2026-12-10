@@ -555,6 +555,24 @@ class RunStore:
             )
 
     # ------------------------------------------------------------------ results
+    def iter_result_records(self, state: str, batch_size: int = 500) -> Iterator[Tuple[RowResult, Dict[str, Any], int, int]]:
+        if state not in RESULT_STATES:
+            raise ValueError("Invalid result state.")
+        cursor = self._conn.execute(
+            "SELECT r.job_idx, r.pass_no, r.row_idx, r.state, r.target_id, r.error, r.skip_reason, e.source_json "
+            "FROM row_state r JOIN extracted e ON e.job_idx = r.job_idx AND e.row_idx = r.row_idx "
+            "WHERE r.state = ? ORDER BY r.job_idx, r.pass_no, r.row_idx",
+            (state,),
+        )
+        while True:
+            rows = cursor.fetchmany(batch_size)
+            if not rows:
+                break
+            for row in rows:
+                record = json.loads(row["source_json"])
+                result = RowResult(row["row_idx"], row["state"], row["target_id"], row["error"], row["skip_reason"])
+                yield result, record, row["job_idx"], row["pass_no"]
+
     def _result_records(self, where: str = "", params: Sequence[Any] = ()) -> List[Tuple[RowResult, Dict[str, Any], int, int]]:
         rows = self._conn.execute(
             "SELECT r.job_idx, r.pass_no, r.row_idx, r.state, r.target_id, r.error, r.skip_reason, e.source_json "

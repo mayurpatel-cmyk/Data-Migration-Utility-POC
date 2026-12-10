@@ -98,6 +98,7 @@ def get_user_from_token(token: str):
             raise HTTPException(status_code=401, detail="Authentication failed.")
 
     if has_verified_totp and token_assurance_level(token) != "aal2":
+        logger.warning("403 MFA_REQUIRED: user %s has a verified authenticator but this session is not aal2.", getattr(user, "id", "?"))
         raise HTTPException(
             status_code=403,
             detail={"code": "MFA_REQUIRED", "message": "MFA verification is required."},

@@ -4,7 +4,7 @@ import { CommonModule } from '@angular/common';
 import { FormsModule } from '@angular/forms';
 import { read, utils, WorkBook, write } from 'xlsx';
 import { CardComponent } from 'src/app/theme/shared/components/card/card.component';
-import { MigrationService } from 'src/app/services/migration.service';
+import { MigrationService, StagedMigrationFile } from 'src/app/services/migration.service';
 import { ToastrService } from 'ngx-toastr';
 import Swal from 'sweetalert2';
 import { AuthService } from '../../Services/auth.service';
@@ -44,6 +44,7 @@ interface JobQueueItem {
   mappings: MappingMeta[];
   targetExtIdField: string;
   operationMode: string;
+  sourceFileId?: string;
 }
 
 @Component({
@@ -68,6 +69,12 @@ export class DefaultComponent implements OnInit, OnDestroy {
 
   currentStep: number = 2;
   selectedFile: File | null = null;
+  stagedFileId: string | null = null;
+  stagedHeadersMap: Record<string, string[]> = {};
+  stagedSampleRows: Record<string, Record<string, unknown>[]> = {};
+  stagedRowCounts: Record<string, number | null> = {};
+  isUploadingFile = false;
+  fileUploadProgress = 0;
   selectedObject: string = '';
   csvHeaders: string[] = [];
   sfObjects: any[] = [];
@@ -87,6 +94,13 @@ export class DefaultComponent implements OnInit, OnDestroy {
   migrationSummary: any = null;
   failedRecords: any[] = [];
   successfulRecords: any[] = [];
+  serverResultRunId: string | null = null;
+  serverResultsAvailable = false;
+  serverFailureRows: Array<{ jobIdx: number; rowIdx: number; error: string | null; record: Record<string, unknown> }> = [];
+  serverFailureTotal = 0;
+  serverFailurePage = 0;
+  readonly serverFailurePageSize = 25;
+  serverFailureLoading = false;
 
   showPreview = false;
   previewData: any[] = [];
@@ -185,7 +199,8 @@ export class DefaultComponent implements OnInit, OnDestroy {
           csvHeaders: Object.keys(job.results.validRecords[0] || {}),
           mappings: enhancedMappings,
           operationMode: job.operationMode || 'insert',
-          targetExtIdField: job.dedupeKey || ''
+          targetExtIdField: job.dedupeKey || '',
+          sourceFileId: job.sourceFileId
         });
       });
 
@@ -321,29 +336,48 @@ export class DefaultComponent implements OnInit, OnDestroy {
     }
   }
 
-  onFileSelected(event: any) {
-    const file = event.target.files[0];
-    if (file) {
-      this.selectedFile = file;
-      const reader = new FileReader();
-      reader.onload = (e: any) => {
-        const data = new Uint8Array(e.target.result);
-        this.workbook = read(data, { type: 'array' });
-        this.availableSheets = this.workbook.SheetNames;
+  onFileSelected(event: Event) {
+    const input = event.target as HTMLInputElement;
+    const file = input.files?.[0];
+    this.selectedFile = file ?? null;
+    this.stagedFileId = null;
+    this.stagedHeadersMap = {};
+    this.stagedSampleRows = {};
+    this.stagedRowCounts = {};
+    this.workbook = null;
+    this.csvHeaders = [];
+    this.availableSheets = [];
+    this.selectedSheetName = '';
+    this.fileUploadProgress = 0;
+    if (!file) return;
+
+    this.isUploadingFile = true;
+    this.migrationService.stageMigrationFile(file, (progress) => {
+      this.fileUploadProgress = progress;
+    }).subscribe({
+      next: (stagedFile: StagedMigrationFile) => {
+        this.stagedFileId = stagedFile.fileId;
+        this.stagedHeadersMap = stagedFile.headersMap;
+        this.stagedSampleRows = stagedFile.sampleRows;
+        this.stagedRowCounts = stagedFile.rowCounts;
+        this.availableSheets = stagedFile.sheets;
+        this.isUploadingFile = false;
+        this.fileUploadProgress = 100;
         if (this.availableSheets.length === 1) {
           this.onSheetSelect(this.availableSheets[0]);
-        } else {
-          this.selectedSheetName = '';
-          this.csvHeaders = [];
         }
-        setTimeout(() => this.cdr.detectChanges());
-      };
-      reader.readAsArrayBuffer(file);
-    } else {
-      this.selectedFile = null;
-      this.csvHeaders = [];
-      this.availableSheets = [];
-    }
+        this.cdr.detectChanges();
+      },
+      error: (error) => {
+        this.isUploadingFile = false;
+        this.selectedFile = null;
+        this.fileUploadProgress = 0;
+        const detail = error?.error?.detail;
+        this.toastr.error(typeof detail === 'string' ? detail : 'Could not upload this file. Check its format and try again.', 'Upload Failed');
+        input.value = '';
+        this.cdr.detectChanges();
+      }
+    });
   }
 
   onSheetSelect(sheetName: string) {
@@ -355,6 +389,11 @@ export class DefaultComponent implements OnInit, OnDestroy {
         this.csvHeaders = json[0].map((h: any) => (h ? String(h).trim() : '')).filter((h: string) => h.length > 0);
       } else {
         this.csvHeaders = [];
+        this.toastr.warning(`Sheet "${sheetName}" appears to be empty.`, 'Empty Data');
+      }
+    } else if (this.stagedFileId) {
+      this.csvHeaders = this.stagedHeadersMap[sheetName] || [];
+      if (!this.csvHeaders.length) {
         this.toastr.warning(`Sheet "${sheetName}" appears to be empty.`, 'Empty Data');
       }
     }
@@ -549,6 +588,10 @@ export class DefaultComponent implements OnInit, OnDestroy {
       this.autoNavigate();
       this.showPreview = false;
       this.previewingItemIndex = null;
+      this.serverResultRunId = null;
+      this.serverResultsAvailable = false;
+      this.serverFailureRows = [];
+      this.serverFailureTotal = 0;
       this.mappings = this.csvHeaders.map((header) => ({
         csvField: header,
         sfField: '',
@@ -1506,8 +1549,9 @@ export class DefaultComponent implements OnInit, OnDestroy {
       this.toastr.warning('Please map at least one field to generate a preview.', 'No Mappings');
       return;
     }
-    const worksheet = this.workbook!.Sheets[this.selectedSheetName];
-    const rawData: any[] = utils.sheet_to_json(worksheet);
+    const rawData: any[] = this.workbook
+      ? utils.sheet_to_json(this.workbook.Sheets[this.selectedSheetName])
+      : this.stagedSampleRows[this.selectedSheetName] || [];
     this.previewHeaders = activeMappings.map((m) => m.sfField);
     const limit = Math.min(rawData.length, 5);
     const previewRows = [];
@@ -1535,8 +1579,9 @@ export class DefaultComponent implements OnInit, OnDestroy {
       this.toastr.warning('This queued item has no mapped fields to preview.', 'Empty Mapping');
       return;
     }
-    const worksheet = this.workbook!.Sheets[item.sheetName];
-    const rawData: any[] = utils.sheet_to_json(worksheet);
+    const rawData: any[] = this.workbook
+      ? utils.sheet_to_json(this.workbook.Sheets[item.sheetName])
+      : this.stagedSampleRows[item.sheetName] || [];
     this.previewItemHeaders = activeMappings.map((m) => m.sfField);
     const limit = Math.min(rawData.length, 5);
     const previewRows = [];
@@ -1679,6 +1724,11 @@ export class DefaultComponent implements OnInit, OnDestroy {
   startMigration() {
     this.showPreview = false;
     this.previewingItemIndex = null;
+    this.serverResultRunId = null;
+    this.serverResultsAvailable = false;
+    this.serverFailureRows = [];
+    this.serverFailureTotal = 0;
+    this.serverFailurePage = 0;
 
     if (this.migrationQueue.length === 0) {
       this.toastr.warning('Please map at least one field before migrating.', 'No Mappings');
@@ -1686,7 +1736,11 @@ export class DefaultComponent implements OnInit, OnDestroy {
     }
 
     let totalRows = 0;
-    if (this.workbook) {
+    if (this.stagedFileId) {
+      this.migrationQueue.forEach((job) => {
+        totalRows += this.stagedRowCounts[job.sheetName] || 0;
+      });
+    } else if (this.workbook) {
       this.migrationQueue.forEach((job) => {
         const worksheet = this.workbook!.Sheets[job.sheetName];
         const rawData: any[] = utils.sheet_to_json(worksheet);
@@ -1714,6 +1768,9 @@ export class DefaultComponent implements OnInit, OnDestroy {
     const warningText = isDeleteOnly
       ? '<p class="text-danger fw-bold small mt-3 mb-0"><i class="feather icon-alert-triangle me-1"></i> WARNING: Deleted records will be moved to the CRM Recycle Bin.</p>'
       : '<p class="text-muted small mt-3 mb-0"><i class="feather icon-shield text-success me-1"></i> Data will be safely chunked by the server to prevent API timeouts.</p>';
+    const totalRowsLabel = totalRows
+      ? totalRows.toLocaleString()
+      : this.stagedFileId ? 'Counted by server during processing' : '0';
 
     Swal.fire({
       title: popupTitle,
@@ -1721,7 +1778,7 @@ export class DefaultComponent implements OnInit, OnDestroy {
         <div class="p-3 bg-light rounded-4 border border-secondary-subtle text-start mb-2 mt-3 shadow-inner">
           <div class="d-flex justify-content-between align-items-center mb-3">
             <span class="text-muted fw-bold small text-uppercase tracking-wide">Total Records</span>
-            <span class="fs-4 fw-bold text-dark">${totalRows.toLocaleString()}</span>
+            <span class="fs-6 fw-bold text-dark">${totalRowsLabel}</span>
           </div>
           <div class="d-flex justify-content-between align-items-center pt-2">
             <span class="text-muted fw-bold small text-uppercase tracking-wide">Execution Plan</span>
@@ -1760,8 +1817,9 @@ export class DefaultComponent implements OnInit, OnDestroy {
               const payload = {
                 queue: this.migrationQueue.map((job) => {
                   let parsedSourceRecords = undefined;
+                  const sourceFileId = this.sourceCrmId === 'csv' ? (job.sourceFileId || this.stagedFileId) : null;
 
-                  if (this.sourceCrmId === 'csv' && this.workbook) {
+                  if (this.sourceCrmId === 'csv' && !sourceFileId && this.workbook) {
                     const worksheet = this.workbook.Sheets[job.sheetName];
                     parsedSourceRecords = utils.sheet_to_json(worksheet);
                   }
@@ -1772,6 +1830,7 @@ export class DefaultComponent implements OnInit, OnDestroy {
                     targetCrmId: this.targetCrmId,
                     batchSize: this.batchSize,
                     externalIdField: job.targetExtIdField,
+                    sourceFileId: sourceFileId || undefined,
                     sourceRecords: parsedSourceRecords
                   };
                 })
@@ -1784,6 +1843,7 @@ export class DefaultComponent implements OnInit, OnDestroy {
               const data = JSON.parse(event.data);
 
               this.activeJobStatus = data.log;
+              if (data.runId) this.serverResultRunId = data.runId;
 
               if (data.log.includes('Completed:')) {
                 this.completedJobsCount++;
@@ -1794,7 +1854,20 @@ export class DefaultComponent implements OnInit, OnDestroy {
               if (data.status === 'Finished' || data.status === 'Failed') {
                 this.isMigrating = false;
 
-                if (data.successData || data.errorData) {
+                if (data.resultCounts) {
+                  this.successfulRecords = [];
+                  this.failedRecords = [];
+                  this.serverResultsAvailable = true;
+                  this.migrationSummary = {
+                    success: data.resultCounts.success || 0,
+                    failed: data.resultCounts.failed || 0,
+                    skipped: data.resultCounts.skipped || 0
+                  };
+                  this.serverResultRunId = data.runId || this.serverResultRunId;
+                  if (this.serverResultRunId && this.serverFailureTotal === 0 && data.resultCounts.failed > 0) {
+                    this.loadServerFailurePage(0);
+                  }
+                } else if (data.successData || data.errorData) {
                   this.successfulRecords = data.successData || [];
                   this.failedRecords = data.errorData || [];
                   this.migrationSummary = {
@@ -1956,6 +2029,32 @@ export class DefaultComponent implements OnInit, OnDestroy {
     this.saveAsCsv(csvOutput, 'error_log');
   }
 
+  serverResultExportUrl(state: 'success' | 'error'): string {
+    return this.serverResultRunId
+      ? this.migrationService.resultExportUrl(this.serverResultRunId, state)
+      : '';
+  }
+
+  loadServerFailurePage(page: number): void {
+    if (!this.serverResultRunId) return;
+    this.serverFailurePage = Math.max(0, page);
+    this.serverFailureLoading = true;
+    const offset = this.serverFailurePage * this.serverFailurePageSize;
+    this.migrationService.getRunFailures(this.serverResultRunId, offset, this.serverFailurePageSize).subscribe({
+      next: (response) => {
+        this.serverFailureRows = response.rows;
+        this.serverFailureTotal = response.total;
+        this.serverFailureLoading = false;
+        this.cdr.detectChanges();
+      },
+      error: () => {
+        this.serverFailureLoading = false;
+        this.toastr.error('Could not load the failed-record preview. You can still download the full error log.', 'Preview Unavailable');
+        this.cdr.detectChanges();
+      }
+    });
+  }
+
   private saveAsCsv(buffer: string, fileName: string) {
     const data = new Blob([buffer], { type: 'text/csv;charset=utf-8;' });
     const link = document.createElement('a');
@@ -1981,6 +2080,12 @@ export class DefaultComponent implements OnInit, OnDestroy {
   resetMigrationSession() {
     this.migrationQueue = [];
     this.selectedFile = null;
+    this.stagedFileId = null;
+    this.stagedHeadersMap = {};
+    this.stagedSampleRows = {};
+    this.stagedRowCounts = {};
+    this.isUploadingFile = false;
+    this.fileUploadProgress = 0;
     this.selectedObject = '';
     this.csvHeaders = [];
 
@@ -1996,6 +2101,11 @@ export class DefaultComponent implements OnInit, OnDestroy {
     this.parentObjectFieldsCache = {};
 
     this.migrationSummary = null;
+    this.serverResultRunId = null;
+    this.serverResultsAvailable = false;
+    this.serverFailureRows = [];
+    this.serverFailureTotal = 0;
+    this.serverFailurePage = 0;
     this.failedRecords = [];
     this.successfulRecords = [];
     this.showPreview = false;

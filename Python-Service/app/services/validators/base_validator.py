@@ -12,6 +12,12 @@ class BaseValidator:
         df['_errors'] = ""
         valid_mask = pd.Series(True, index=df.index)
 
+        if '_originalRowNumber' in df.columns:
+            row_numbers = df['_originalRowNumber'].tolist()
+            df = df.drop(columns=['_originalRowNumber'])
+        else:
+            row_numbers = [(i + 2) for i in df.index]
+
         is_duplicate = df.duplicated(keep='first') 
         duplicates_removed = int(is_duplicate.sum())
         if duplicates_removed > 0:
@@ -39,8 +45,13 @@ class BaseValidator:
         if not invalid_df.empty:
             invalid_dicts = invalid_df.drop(columns=['_errors']).to_dict(orient="records")
             errors_list = invalid_df['_errors'].tolist()
+            invalid_indices = invalid_df.index.tolist()
             for i, rec in enumerate(invalid_dicts):
-                invalid_records_output.append({"originalRow": rec, "errors": str(errors_list[i]).strip()})
+                invalid_records_output.append({
+                    "originalRow": rec,
+                    "errors": str(errors_list[i]).strip(),
+                    "rowNumber": row_numbers[invalid_indices[i]],
+                })
 
         return {
             "stats": {"total": initial_count, "valid": len(valid_df), "invalid": len(invalid_df), "duplicates": duplicates_removed},

@@ -344,12 +344,21 @@
             <label for="fileUpload" class="form-label fw-bold">1. Upload your Export (.csv or .xlsx)</label>
             <div class="file-upload-wrapper">
               <input type="file" id="fileUpload" class="form-control"
-                accept=".csv, application/vnd.openxmlformats-officedocument.spreadsheetml.sheet, application/vnd.ms-excel"
+                accept=".csv, .xlsx, text/csv, application/vnd.openxmlformats-officedocument.spreadsheetml.sheet"
+                [disabled]="isUploadingFile"
                 (change)="onFileSelected($event)">
             </div>
-            @if (selectedFile) {
+            @if (isUploadingFile) {
+            <div class="mt-2 small text-primary">
+              Uploading file to the secure server: {{ fileUploadProgress }}%
+              <div class="progress mt-1" role="progressbar" [attr.aria-valuenow]="fileUploadProgress" aria-valuemin="0" aria-valuemax="100">
+                <div class="progress-bar progress-bar-striped progress-bar-animated" [style.width.%]="fileUploadProgress"></div>
+              </div>
+            </div>
+            }
+            @if (selectedFile && stagedFileId) {
             <div class="text-success mt-2 fw-medium small d-flex align-items-center gap-1">
-              <i class="feather icon-check-circle"></i> {{ selectedFile.name }} loaded successfully.
+              <i class="feather icon-check-circle"></i> {{ selectedFile.name }} staged on server.
             </div>
             }
             @if (availableSheets.length > 1) {
@@ -510,7 +519,7 @@
 
       <div class="d-flex justify-content-end mt-4 pt-3 border-top">
         <button class="btn btn-primary d-flex align-items-center gap-2 shadow-sm"
-          [disabled]="!selectedFile || !selectedObject || !selectedSheetName" (click)="goToMapping()">
+          [disabled]="isUploadingFile || !selectedFile || (sourceCrmId === 'csv' && !stagedFileId && !workbook) || !selectedObject || !selectedSheetName" (click)="goToMapping()">
           Next: Map Fields <i class="feather icon-arrow-right"></i>
         </button>
       </div>
@@ -1379,7 +1388,7 @@
         </div>
       </div>
 
-      @if (failedRecords.length > 0) {
+      @if ((serverResultsAvailable ? serverFailureTotal : failedRecords.length) > 0) {
       <div class="mt-4">
         <div class="table-responsive border rounded shadow-sm" style="max-height: 350px; overflow-y: auto;">
           <table class="table table-hover align-middle mb-0">
@@ -1390,10 +1399,10 @@
               </tr>
             </thead>
             <tbody>
-              @for (fail of failedRecords; track $index) {
+              @for (fail of (serverResultsAvailable ? serverFailureRows : failedRecords); track $index) {
               <tr>
                 <td class="p-3 fw-bold text-dark border-end bg-white">
-                  {{ fail.record.Name || fail.record.LastName || fail.record.Email || 'Record #' + ($index + 1) }}
+                  {{ fail.record.Name || fail.record.LastName || fail.record.Email || 'Record #' + (serverResultsAvailable ? fail.rowIdx + 1 : $index + 1) }}
                 </td>
                 <td class="p-3 text-danger small bg-danger-subtle bg-opacity-10">
                   <div class="d-flex align-items-start gap-2">
@@ -1406,6 +1415,24 @@
             </tbody>
           </table>
         </div>
+        @if (serverResultsAvailable) {
+        <div class="d-flex justify-content-between align-items-center mt-2 small text-muted">
+          <span>
+            @if (serverFailureLoading) { Loading failed-record preview... }
+            @else {
+              Showing {{ serverFailurePage * serverFailurePageSize + 1 }}–{{ serverFailurePage * serverFailurePageSize + serverFailureRows.length }}
+              of {{ serverFailureTotal }} failed records
+            }
+          </span>
+          <div class="d-flex gap-2">
+            <button class="btn btn-sm btn-outline-secondary" [disabled]="serverFailureLoading || serverFailurePage === 0"
+              (click)="loadServerFailurePage(serverFailurePage - 1)">Previous</button>
+            <button class="btn btn-sm btn-outline-secondary"
+              [disabled]="serverFailureLoading || (serverFailurePage + 1) * serverFailurePageSize >= serverFailureTotal"
+              (click)="loadServerFailurePage(serverFailurePage + 1)">Next</button>
+          </div>
+        </div>
+        }
       </div>
       }
 
@@ -1413,6 +1440,16 @@
         <div class="col-sm-12 text-center">
 
           <div class="mb-4">
+            @if (serverResultsAvailable && serverResultRunId && migrationSummary?.success > 0) {
+            <a class="btn btn-outline-success mx-2 shadow-sm" [href]="serverResultExportUrl('success')">
+              <i class="feather icon-download-cloud me-2"></i> Download Success Log ({{ migrationSummary.success }})
+            </a>
+            }
+            @if (serverResultsAvailable && serverResultRunId && migrationSummary?.failed > 0) {
+            <a class="btn btn-outline-danger mx-2 shadow-sm" [href]="serverResultExportUrl('error')">
+              <i class="feather icon-alert-octagon me-2"></i> Download Error Log ({{ migrationSummary.failed }})
+            </a>
+            }
             @if (successfulRecords && successfulRecords.length > 0) {
             <button class="btn btn-outline-success mx-2 shadow-sm" (click)="downloadSuccessLog()">
               <i class="feather icon-download-cloud me-2"></i> Download Success Log ({{ successfulRecords.length }})

@@ -1,6 +1,23 @@
 from typing import Any, Mapping, Sequence
 
 
+def normalize_spreadsheet_headers(values: Sequence[Any]) -> list[str]:
+    headers = []
+    used = set()
+    for index, value in enumerate(values):
+        base = str(value).strip() if value is not None else ""
+        if not base:
+            base = f"Unnamed_{index}"
+        header = base
+        suffix = 2
+        while header in used:
+            header = f"{base}_{suffix}"
+            suffix += 1
+        used.add(header)
+        headers.append(header)
+    return headers
+
+
 def spreadsheet_safe_cell(value: Any) -> Any:
     if not isinstance(value, str):
         return value

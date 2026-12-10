@@ -1,7 +1,6 @@
 import { Component, OnInit, OnDestroy, NgZone, inject, ChangeDetectorRef, HostListener } from '@angular/core';
 import { CommonModule } from '@angular/common';
 import { FormsModule } from '@angular/forms';
-import { read, utils, WorkBook, write } from 'xlsx';
 import { CardComponent } from 'src/app/theme/shared/components/card/card.component';
 import { ToastrService } from 'ngx-toastr';
 import { Router } from '@angular/router';
@@ -13,7 +12,6 @@ import { MigrationService } from 'src/app/services/migration.service';
 import { DataTransferService } from 'src/app/services/data-transfer.service';
 import { AuthService } from '../../Services/auth.service';
 import { MappingApiService } from 'src/app/services/mapping-api.service';
-import { toSpreadsheetSafeCsv } from 'src/app/utils/csv-safety';
 
 interface ValidationJob {
   sheetName: string;
@@ -23,7 +21,9 @@ interface ValidationJob {
   mappings: any[];
   dedupeKey: string;
   operationMode: string;
+  sourceFileId?: string;
   results?: any;
+  errorMessage?: string;
   status?: 'pending' | 'validating' | 'done' | 'error';
 }
 
@@ -45,7 +45,9 @@ export class DataValidationComponent implements OnInit, OnDestroy {
 
   currentStep = 1;
   selectedFile: File | null = null;
-  workbook: WorkBook | null = null;
+  stagedFileId: string | null = null;
+  isStagingFile = false;
+  fileUploadProgress = 0;
   availableSheets: string[] = [];
   allHeadersMap: { [sheetName: string]: string[] } = {};
 
@@ -189,34 +191,58 @@ export class DataValidationComponent implements OnInit, OnDestroy {
   get errorJobs() {
     return this.validationQueue
       .map((job, index) => ({ job, index }))
-      .filter(item => item.job.results?.invalidRecords?.length > 0);
+      .filter(item => item.job.results?.stats?.invalid > 0);
   }
 
   get paginatedErrorRecords() {
     if (this.selectedErrorJobIndex === -1 || !this.validationQueue[this.selectedErrorJobIndex]) return [];
-    const records = this.validationQueue[this.selectedErrorJobIndex].results.invalidRecords;
-    const start = (this.errorCurrentPage - 1) * this.errorPageSize;
-    return records.slice(start, start + this.errorPageSize);
+    return this.validationQueue[this.selectedErrorJobIndex].results.invalidRecords || [];
   }
 
   get errorTotalPages() {
     if (this.selectedErrorJobIndex === -1 || !this.validationQueue[this.selectedErrorJobIndex]) return 1;
-    const total = this.validationQueue[this.selectedErrorJobIndex].results.invalidRecords.length;
+    const total = this.validationQueue[this.selectedErrorJobIndex].results.stats.invalid;
     return Math.ceil(total / this.errorPageSize) || 1;
   }
 
   get currentErrorMaxBound() {
     if (this.selectedErrorJobIndex === -1) return 0;
-    const total = this.validationQueue[this.selectedErrorJobIndex].results.invalidRecords.length;
+    const total = this.validationQueue[this.selectedErrorJobIndex].results.stats.invalid;
     return Math.min(this.errorCurrentPage * this.errorPageSize, total);
   }
 
-  nextErrorPage() {
-    if (this.errorCurrentPage < this.errorTotalPages) this.errorCurrentPage++;
+  async selectErrorJob(index: number) {
+    this.selectedErrorJobIndex = index;
+    this.errorCurrentPage = 1;
+    await this.loadInvalidRecordsPage();
   }
 
-  prevErrorPage() {
-    if (this.errorCurrentPage > 1) this.errorCurrentPage--;
+  async nextErrorPage() {
+    if (this.errorCurrentPage >= this.errorTotalPages) return;
+    this.errorCurrentPage++;
+    await this.loadInvalidRecordsPage();
+  }
+
+  async prevErrorPage() {
+    if (this.errorCurrentPage <= 1) return;
+    this.errorCurrentPage--;
+    await this.loadInvalidRecordsPage();
+  }
+
+  private async loadInvalidRecordsPage() {
+    const job = this.validationQueue[this.selectedErrorJobIndex];
+    if (!job?.results?.validationId) return;
+    try {
+      const offset = (this.errorCurrentPage - 1) * this.errorPageSize;
+      const page = await firstValueFrom(
+        this.validationApi.getInvalidRecords(job.results.validationId, offset, this.errorPageSize)
+      );
+      job.results.invalidRecords = page.records;
+      this.cdr.detectChanges();
+    } catch (error) {
+      this.toastr.error('Could not load this page of validation errors.', 'Validation Results');
+      this.errorCurrentPage = Math.max(1, this.errorCurrentPage - 1);
+    }
   }
 
   getSfFieldMeta(fieldName: string): any {
@@ -309,6 +335,9 @@ export class DataValidationComponent implements OnInit, OnDestroy {
     const previousSheet = this.selectedSheetName;
 
     this.selectedFile = file;
+    this.stagedFileId = null;
+    this.isStagingFile = true;
+    this.fileUploadProgress = 0;
     this.availableSheets = [];
     this.csvHeaders = [];
 
@@ -320,13 +349,17 @@ export class DataValidationComponent implements OnInit, OnDestroy {
       );
     }
 
-    const formData = new FormData();
-    formData.append('file', file);
-
     try {
-      this.toastr.info('Extracting file headers...', 'Reading File');
-      const res: any = await firstValueFrom(this.validationApi.extractHeaders(formData));
+      this.toastr.info('Uploading file for server-side inspection...', 'Preparing File');
+      const res: any = await firstValueFrom(
+        this.migrationService.stageMigrationFile(file, progress => {
+          this.fileUploadProgress = progress;
+          this.cdr.detectChanges();
+        })
+      );
 
+      this.stagedFileId = res.fileId;
+      this.fileUploadProgress = 100;
       this.availableSheets = res.sheets;
       this.allHeadersMap = res.headersMap;
 
@@ -339,7 +372,13 @@ export class DataValidationComponent implements OnInit, OnDestroy {
         }
       }
     } catch (error) {
-      this.toastr.error('Failed to read file headers. The file might be corrupted.');
+      this.stagedFileId = null;
+      this.fileUploadProgress = 0;
+      const detail = (error as any)?.error?.detail;
+      this.toastr.error(typeof detail === 'string' ? detail : 'Failed to upload or inspect the file. Check its format and try again.');
+    } finally {
+      this.isStagingFile = false;
+      this.cdr.detectChanges();
     }
   }
 
@@ -411,7 +450,7 @@ export class DataValidationComponent implements OnInit, OnDestroy {
     });
 
     if (updatedCount > 0) {
-      this.toastr.success(`Updated '${csvField}' across ${updatedCount} records. Correct data was left untouched!`, 'Smart Update Applied');
+      this.toastr.success(`Updated '${csvField}' across ${updatedCount} visible records. Correct data was left untouched!`, 'Smart Update Applied');
     } else {
       this.toastr.info(`No records had an error in '${csvField}', so nothing was changed.`, 'No Updates Needed');
     }
@@ -1099,7 +1138,7 @@ export class DataValidationComponent implements OnInit, OnDestroy {
     this.recalculateStats();
 
     if (this.currentStep === 2) {
-      const nextErrorIdx = this.validationQueue.findIndex(j => j.results?.invalidRecords?.length > 0);
+      const nextErrorIdx = this.validationQueue.findIndex(j => j.results?.stats?.invalid > 0);
       this.selectedErrorJobIndex = nextErrorIdx !== -1 ? nextErrorIdx : -1;
       this.errorCurrentPage = 1;
     }
@@ -1125,10 +1164,8 @@ export class DataValidationComponent implements OnInit, OnDestroy {
 
       processedAtLeastOne = true;
       job.status = 'validating';
+      job.errorMessage = undefined;
       this.cdr.detectChanges();
-
-      const formData = new FormData();
-      formData.append('file', this.selectedFile as Blob, this.selectedFile!.name);
 
       const config = {
         targetObject: job.targetObject,
@@ -1139,29 +1176,25 @@ export class DataValidationComponent implements OnInit, OnDestroy {
         sfRules: schemaRules
       };
 
-      formData.append('config', JSON.stringify(config));
-
       try {
-        const res: any = await firstValueFrom(this.validationApi.validateData(formData));
+        if (!this.stagedFileId) {
+          throw new Error('The selected file has not finished uploading.');
+        }
+        const res: any = await firstValueFrom(this.validationApi.validateStagedData({
+          fileId: this.stagedFileId,
+          config
+        }));
         job.results = res;
         job.status = 'done';
 
       } catch (error: any) {
         job.status = 'error';
         queueHasErrors = true;
-
-        if (error.name === 'TimeoutError') {
-          this.toastr.error(`Batch for ${job.targetObject} timed out. The file is too large.`, 'Timeout Warning');
-        } else if (error.status === 504) {
-          this.toastr.error(`The Data Engine timed out processing ${job.targetObject}. Try splitting the file.`, 'Server Timeout');
-        } else if (error.error && error.error.message) {
-          this.toastr.error(error.error.message, `Error: ${job.targetObject}`);
-        } else {
-          this.toastr.error(`An unexpected error occurred while validating ${job.targetObject}.`, 'Validation Failed');
-        }
+        job.errorMessage = this.getValidationErrorMessage(error);
+        this.toastr.error(job.errorMessage, `Validation Failed: ${job.targetObject}`);
       }
 
-      const firstErrorIdx = this.validationQueue.findIndex(j => j.results?.invalidRecords?.length > 0);
+      const firstErrorIdx = this.validationQueue.findIndex(j => j.results?.stats?.invalid > 0);
       this.selectedErrorJobIndex = firstErrorIdx !== -1 ? firstErrorIdx : -1;
       this.errorCurrentPage = 1;
 
@@ -1184,68 +1217,58 @@ export class DataValidationComponent implements OnInit, OnDestroy {
         this.toastr.info(`All items in the queue are already up-to-date.`, 'No New Validation Needed');
       }
     } else {
-      this.toastr.error('Validation completely failed. Check the browser console.', 'Failed');
+      this.toastr.error('Validation failed. Review the failed queue items for details.', 'Failed');
     }
 
     this.cdr.detectChanges();
   }
 
+  private getValidationErrorMessage(error: any): string {
+    if (error?.name === 'TimeoutError') {
+      return `Validation is still processing ${this.selectedFile?.name || 'the selected file'} or the request timed out. Check the server logs before retrying.`;
+    }
+
+    const detail = error?.error?.detail;
+    if (typeof detail === 'string' && detail.trim()) {
+      return detail.trim().slice(0, 600);
+    }
+    if (Array.isArray(detail)) {
+      const messages = detail
+        .map((item: any) => typeof item === 'string' ? item : item?.msg || item?.message)
+        .filter((message: unknown): message is string => typeof message === 'string' && !!message.trim());
+      if (messages.length) return messages.join('; ').slice(0, 600);
+    }
+    if (detail && typeof detail === 'object') {
+      const message = detail.message || detail.msg;
+      if (typeof message === 'string' && message.trim()) return message.trim().slice(0, 600);
+    }
+
+    const status = Number(error?.status || 0);
+    if (status === 0) return 'Could not reach the validation server. Check your connection and try again.';
+    if (status === 413) return 'The file exceeds the server upload-size limit. Use a smaller file or split it into smaller files.';
+    if (status === 401) return 'Your session expired. Log in again, then retry validation.';
+    if (status === 403) return 'The validation request was rejected. Refresh your session and try again.';
+    if (status === 504) return 'The validation server timed out. Check the server logs and retry the staged file.';
+    if (status) return `Validation failed with HTTP ${status}. The server did not provide an error description.`;
+    return 'Validation failed before the server returned an error description. Check your connection and try again.';
+  }
+
   downloadCleanData() {
-    const newWorkbook = utils.book_new();
-    let hasData = false;
-
-    this.validationQueue.forEach((job) => {
-      if (job.results?.validRecords?.length > 0) {
-        const worksheet = utils.json_to_sheet(job.results.validRecords);
-        const sheetTitle = (job.sheetName || `Clean_${job.targetObject}`).substring(0, 31);
-        utils.book_append_sheet(newWorkbook, worksheet, sheetTitle);
-        hasData = true;
-      }
-    });
-
-    if (!hasData) {
+    const jobs = this.validationQueue.filter(job => job.results?.stats?.valid > 0);
+    if (!jobs.length) {
       this.toastr.warning('No valid data available to download.', 'Empty');
       return;
     }
-
-    const wbout = write(newWorkbook, { bookType: 'xlsx', type: 'array' });
-    const blob = new Blob([wbout], { type: 'application/octet-stream' });
-    const link = document.createElement('a');
-    link.href = window.URL.createObjectURL(blob);
-    link.download = `Cleaned_Batch_Data.xlsx`;
-    link.click();
+    this.downloadValidationFiles(jobs, 'valid');
   }
 
   downloadDuplicates() {
-    let allDuplicates: any[] = [];
-
-    this.validationQueue.forEach(job => {
-      if (job.results?.invalidRecords?.length > 0) {
-        const duplicateRecords = job.results.invalidRecords
-          .filter((ir: any) => ir.errors.includes('Duplicate Record'))
-          .map((ir: any) => ({
-            SourceSheet: job.sheetName,
-            TargetObject: job.targetObject,
-            RowNumber: ir.rowNumber,
-            Errors: ir.errors,
-            ...ir.originalRow
-          }));
-          
-        allDuplicates = [...allDuplicates, ...duplicateRecords];
-      }
-    });
-
-    if (allDuplicates.length === 0) {
+    const jobs = this.validationQueue.filter(job => job.results?.stats?.duplicates > 0);
+    if (!jobs.length) {
       this.toastr.info('No duplicate records found to download.', 'Empty');
       return;
     }
-
-    const csvOutput = toSpreadsheetSafeCsv(allDuplicates);
-    const blob = new Blob([csvOutput], { type: 'text/csv;charset=utf-8;' });
-    const link = document.createElement('a');
-    link.href = window.URL.createObjectURL(blob);
-    link.download = `Validation_Duplicates.csv`;
-    link.click();
+    this.downloadValidationFiles(jobs, 'duplicates');
   }
 
   recalculateStats() {
@@ -1255,14 +1278,14 @@ export class DataValidationComponent implements OnInit, OnDestroy {
 
     this.validationQueue.forEach(job => {
       if (job.results) {
-        totalValid += job.results.validRecords?.length || 0;
-        totalInvalid += job.results.invalidRecords?.length || 0;
+        totalValid += job.results.stats?.valid || 0;
+        totalInvalid += job.results.stats?.invalid || 0;
         totalDuplicates += job.results.stats?.duplicates || 0;
       }
     });
 
     this.aggregateStats = {
-      total: totalValid + totalInvalid + totalDuplicates,
+      total: this.validationQueue.reduce((total, job) => total + (job.results?.stats?.total || 0), 0),
       valid: totalValid,
       invalid: totalInvalid,
       duplicates: totalDuplicates
@@ -1272,36 +1295,29 @@ export class DataValidationComponent implements OnInit, OnDestroy {
   async revalidateJob(jobIndex: number) {
     const job = this.validationQueue[jobIndex];
     if (!job?.results?.invalidRecords?.length) return;
+    const previousInvalidCount = job.results.stats.invalid;
 
     this.isValidating = true;
     this.toastr.info(`Re-validating ${job.targetObject} records...`, 'Processing');
     this.cdr.detectChanges();
 
-    const recordsToTest = job.results.invalidRecords.map((ir: any) => {
-      return { ...ir.originalRow, _originalRowNumber: ir.rowNumber };
-    });
-    const payload = {
-      targetObject: job.targetObject,
-      records: recordsToTest,
-      mappings: job.mappings,
-      dedupeKey: job.dedupeKey,
-      targetCrmId: this.targetCrmId,
-      sfRules: this.buildRulesDict()
-    };
-
     try {
-      const res: any = await firstValueFrom(this.validationApi.revalidateData(payload));
+      const recordsToTest = job.results.invalidRecords.map((ir: any) => ({
+        ...ir.originalRow,
+        _originalRowNumber: ir.rowNumber
+      }));
+      const res: any = await firstValueFrom(
+        this.validationApi.revalidateStagedRecords(job.results.validationId, recordsToTest)
+      );
 
-      const previousValid = job.results.validRecords || [];
-      const newValid = res.validRecords || [];
-
-      job.results.validRecords = [...previousValid, ...newValid]; 
+      job.results.stats = res.stats;
       job.results.invalidRecords = res.invalidRecords || [];
+      this.errorCurrentPage = 1;
 
       this.recalculateStats();
 
-      if (newValid.length > 0) {
-        this.toastr.success(`Successfully fixed ${newValid.length} records!`, 'Errors Resolved');
+      if (job.results.stats.invalid < previousInvalidCount) {
+        this.toastr.success('Edited records were re-validated and saved.', 'Validation Updated');
       } else {
         this.toastr.warning('Records still contain errors. Please review them.', 'Still Invalid');
       }
@@ -1312,8 +1328,8 @@ export class DataValidationComponent implements OnInit, OnDestroy {
     }
 
     this.isValidating = false;
-    if (job.results.invalidRecords.length === 0) {
-      const nextErrorIdx = this.validationQueue.findIndex(j => j.results?.invalidRecords?.length > 0);
+    if (job.results.stats.invalid === 0) {
+      const nextErrorIdx = this.validationQueue.findIndex(j => j.results?.stats?.invalid > 0);
       this.selectedErrorJobIndex = nextErrorIdx !== -1 ? nextErrorIdx : -1;
       this.errorCurrentPage = 1;
     }
@@ -1321,29 +1337,23 @@ export class DataValidationComponent implements OnInit, OnDestroy {
   }
 
   downloadErrorLog() {
-    let allErrors: any[] = [];
+    const jobs = this.validationQueue.filter(job => job.results?.stats?.invalid > 0);
+    this.downloadValidationFiles(jobs, 'invalid');
+  }
 
-    this.validationQueue.forEach(job => {
-      if (job.results?.invalidRecords?.length > 0) {
-        const mappedErrors = job.results.invalidRecords.map((ir: any) => ({
-          SourceSheet: job.sheetName,
-          TargetObject: job.targetObject,
-          RowNumber: ir.rowNumber,
-          Errors: ir.errors,
-          ...ir.originalRow
-        }));
-        allErrors = [...allErrors, ...mappedErrors];
-      }
+  private downloadValidationFiles(
+    jobs: ValidationJob[],
+    state: 'valid' | 'invalid' | 'duplicates'
+  ) {
+    jobs.forEach(job => {
+      const link = document.createElement('a');
+      link.href = this.validationApi.validationExportUrl(job.results.validationId, state);
+      link.download = `${job.targetObject}_${state}.csv`;
+      link.rel = 'noopener';
+      document.body.appendChild(link);
+      link.click();
+      link.remove();
     });
-
-    if (allErrors.length === 0) return;
-
-    const csvOutput = toSpreadsheetSafeCsv(allErrors);
-    const blob = new Blob([csvOutput], { type: 'text/csv;charset=utf-8;' });
-    const link = document.createElement('a');
-    link.href = window.URL.createObjectURL(blob);
-    link.download = `Validation_ErrorLog.csv`;
-    link.click();
   }
 
   markAsEdited(record: any, fieldName: string) {
@@ -1354,16 +1364,25 @@ export class DataValidationComponent implements OnInit, OnDestroy {
   }
 
   routeToMigration() {
-    const validJobs = this.validationQueue.filter(j => j.results && j.results.validRecords && j.results.validRecords.length > 0);
+    const validJobs = this.validationQueue.filter(j => j.results?.stats?.valid > 0);
 
     if (validJobs.length === 0) {
       this.toastr.warning('No valid records to migrate! Please check the Error Logs.', 'Cannot Route');
       return;
     }
 
+    if (this.aggregateStats.invalid > 0) {
+      this.toastr.warning('Resolve all validation errors before sending the cleaned files to migration.', 'Unresolved Errors');
+      return;
+    }
+
+    validJobs.forEach(job => {
+      job.sourceFileId = job.results.cleanFileId;
+      job.csvHeaders = job.csvHeaders || this.csvHeaders;
+    });
     this.dataTransfer.setValidatedData(
       validJobs,
-      `Cleaned_${this.selectedFile?.name || 'Batch.xlsx'}`,
+      `Cleaned_${this.selectedFile?.name || 'Batch.csv'}`,
       ''
     );
 

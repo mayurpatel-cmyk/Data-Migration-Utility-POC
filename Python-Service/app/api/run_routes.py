@@ -1,14 +1,18 @@
 import logging
 import uuid
+import csv
+import io
 from contextlib import contextmanager
 from typing import Any, Dict, List, Optional
 
 from fastapi import APIRouter, Depends, HTTPException
 from pydantic import BaseModel, Field, model_validator
+from fastapi.responses import StreamingResponse
 
 from app.api.dependencies.auth import get_current_user
 from app.services.run_access import RunAccess
 from app.services.store import BASE_RUNS_DIR, RunForbidden, RunNotFound, RunStore
+from app.utils.csv_safety import spreadsheet_safe_cell, spreadsheet_safe_header
 
 logger = logging.getLogger(__name__)
 router = APIRouter()
@@ -76,6 +80,55 @@ def get_run(run_id: str, current_user=Depends(get_current_user)) -> Dict[str, An
         return {"success": True, **summary, "jobs": store.job_progress(), "jobColumns": store.job_columns()}
     finally:
         store.close()
+
+
+@router.get("/api/runs/{run_id}/export/{state}")
+def export_run_results(run_id: str, state: str, current_user=Depends(get_current_user)):
+    if state not in ("success", "error"):
+        raise HTTPException(status_code=400, detail="state must be 'success' or 'error'.")
+
+    store = _open_run(current_user.id, run_id)
+
+    def generate_csv():
+        try:
+            columns = {}
+            for result, record, _, _ in store.iter_result_records(state):
+                row = store._decorate(result, record)
+                if state == "error":
+                    row["Error"] = row.pop("Target_Error", "Unknown Error")
+                for column in row:
+                    columns.setdefault(column, None)
+
+            original_columns = list(columns)
+            safe_columns = list(spreadsheet_safe_header(original_columns).values())
+            output = io.StringIO(newline="")
+            writer = csv.DictWriter(output, fieldnames=safe_columns, extrasaction="ignore")
+            writer.writeheader()
+            yield output.getvalue()
+            output.seek(0)
+            output.truncate(0)
+
+            for result, record, _, _ in store.iter_result_records(state):
+                row = store._decorate(result, record)
+                if state == "error":
+                    row["Error"] = row.pop("Target_Error", "Unknown Error")
+                safe_row = {
+                    spreadsheet_safe_cell(key): spreadsheet_safe_cell(value)
+                    for key, value in row.items()
+                }
+                writer.writerow(safe_row)
+                yield output.getvalue()
+                output.seek(0)
+                output.truncate(0)
+        finally:
+            store.close()
+
+    filename = f"{run_id}_{state}.csv"
+    return StreamingResponse(
+        generate_csv(),
+        media_type="text/csv; charset=utf-8",
+        headers={"Content-Disposition": f'attachment; filename="{filename}"'},
+    )
 
 
 @router.get("/api/runs/{run_id}/failures")

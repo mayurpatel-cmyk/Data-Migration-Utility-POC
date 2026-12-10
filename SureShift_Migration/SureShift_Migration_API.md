@@ -179,16 +179,39 @@ For Excel, every sheet's header row is returned so the UI can prompt for a sheet
   "targetCrmId": "salesforce"
 }
 ```
-Processes the file in 10,000-row chunks through `process_validation_batch`, aggregating stats across chunks. This is a one-shot REST call (no staging DB, no session); its valid/invalid records are returned to the frontend. `/ws/validate-stream` is a separate live-CRM validation flow that stages records in SQLite and supports revalidation.
+Stages the upload in bounded 1 MiB reads, then validates `.csv` and `.xlsx` rows in 2,000-record chunks. Results are stored in an owner-scoped SQLite database; the response contains counts and only the first 50 valid and invalid rows. The upload limit defaults to 2 GiB and can be changed with `SURESHIFT_MAX_MIGRATION_UPLOAD_BYTES`. Legacy `.xls` and arbitrary binary formats are not supported.
 
 **Response:**
 ```json
 {
+  "validationId": "32-character-id",
+  "cleanFileId": "32-character-id",
   "stats": {"total": 500, "valid": 480, "invalid": 20, "duplicates": 3},
-  "invalidRecords": [{"originalRow": {...}, "errors": "[Email: Invalid Email format.] "}],
-  "validRecords": [{...}]
+  "invalidRecords": [{"rowNumber": 7, "originalRow": {...}, "errors": "[Email: Invalid Email format.] "}],
+  "validRecords": [{...}],
+  "invalidRecordsPageSize": 50
 }
 ```
+
+---
+
+### `POST /api/python/validate-staged`
+
+JSON body: `{"fileId": "<id from /api/migration/upload>", "config": <same config object shown above>}`. Uses the already-staged, owner-scoped upload, so the file is transferred only once. Validation scans all records but bounds memory by chunk size; full records and errors remain on disk.
+
+### `GET /api/python/validation/{validation_id}/invalid-records?offset=0&limit=50`
+
+Returns an owner-checked page of invalid rows and the total invalid count (`limit` is capped at 200).
+
+### `POST /api/python/validation/{validation_id}/revalidate`
+
+JSON body: `{"records": [...]}` containing at most 200 edited rows, each retaining its `_originalRowNumber`. Updates persisted results and regenerates the cleaned staged CSV.
+
+### `GET /api/python/validation/{validation_id}/export/{valid|invalid|duplicates}`
+
+Streams a CSV export from the persisted result database without materializing the full result in the browser.
+
+Validation result databases and staged upload files are removed by the hourly cleanup sweep after seven days by default.
 
 ---
 
@@ -214,6 +237,7 @@ JSON body, no file — re-runs validation over records already in memory client-
 ### `GET /api/validation/sessions`
 
 Lists up to 10 recent validation staging sessions (SQLite files under `SureShift_staging_databases/{crm}/{object}/{session_id}.db`), most recent first. The backend runs an hourly cleanup sweep and deletes staging files older than seven days by default.
+File-validation results created by `/api/python/validate` or `/api/python/validate-staged` use the separate owner-scoped result APIs above and are not listed here.
 
 **Response:**
 ```json
@@ -228,6 +252,10 @@ Lists up to 10 recent validation staging sessions (SQLite files under `SureShift
 ---
 
 ## migration_routes.py
+
+### `POST /api/migration/upload`
+
+Authenticated multipart upload for the file-based migration screen. Accepts UTF-8 `.csv` and `.xlsx` files, stages the file under an owner-scoped server directory, and returns a random `fileId`, sheet names, headers, and a five-row preview. The browser sends that `fileId` with each queued job instead of serializing every source row into the migration WebSocket message. Staged uploads are removed by the hourly cleanup sweep after seven days by default; a migration attempt refreshes the upload's expiry. The configured upload limit defaults to 2 GiB (`SURESHIFT_MAX_MIGRATION_UPLOAD_BYTES`); Nginx allows up to 2 GiB on this route. Legacy `.xls` files are not supported. The current migration engine still materializes the staged rows and payload in backend memory, so the file-reference transport avoids browser freezes but does not yet guarantee bounded-memory processing for million-row files.
 
 ### `WS /ws/migrate`
 
@@ -263,7 +291,7 @@ For a CSV-sourced job, set `sourceCrmId: "csv"` and include `sourceRecords: [...
 
 `migrationTimeFilter` on a job is an optional date-range object, typically `{"field":"LastModifiedDate","startDate":"2026-01-01","endDate":"2026-01-31","utcOffsetMinutes":330}`. It is translated to CRM-specific clauses and also applies to previews/prechecks where supported.
 
-Jobs are topologically sorted by reference dependency (`sort_jobs_by_dependency`, see `ARCHITECTURE.md` §4) before execution, which can inject synthetic `isPass3Patch` jobs for circular references. The server streams progress messages for the duration of the connection and closes it when the queue completes:
+Jobs are topologically sorted by reference dependency (`sort_jobs_by_dependency`, see `ARCHITECTURE.md` §4) before execution, which can inject synthetic `isPass3Patch` jobs for circular references. A file-based CSV/XLSX job may include `sourceFileId` and `sheetName`; the server reads that staged file, while CRM-to-CRM jobs retain their existing source extraction flow. The server streams progress messages for the duration of the connection and closes it when the queue completes:
 
 ```json
 {"log": "[Contacts] Standard Sync: Injecting data stream into Zoho CRM...", "status": "Running"}
@@ -407,6 +435,7 @@ All routes below require authentication. Runs are stored in local SQLite; access
 | `GET /api/runs` | List the caller's runs |
 | `GET /api/runs/recoverable` | List unfinished/failed runs for the currently connected org pair, including eligible colleague runs |
 | `GET /api/runs/{run_id}` | Get summary, per-job progress, and job columns |
+| `GET /api/runs/{run_id}/export/{success|error}` | Stream a completed run's success or error CSV without loading it into the browser |
 | `GET /api/runs/{run_id}/failures` | Page through error/blocked records, optionally filtering by job, search, or error group |
 | `GET /api/runs/{run_id}/queued` | View rows queued for retry, including corrected-value diffs |
 | `PATCH /api/runs/{run_id}/records` | Edit up to 500 records and queue the edited rows for a subsequent retry/resume |

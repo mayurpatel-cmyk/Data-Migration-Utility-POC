@@ -16,7 +16,28 @@ export class ValidationApiService {
   }
 
   validateData(formData: FormData): Observable<any> {
-    return this.http.post<any>(`${this.baseUrl}/validate`, formData).pipe(timeout(300000));
+    return this.http.post<any>(`${this.baseUrl}/validate`, formData).pipe(timeout(2 * 60 * 60 * 1000));
+  }
+
+  validateStagedData(payload: { fileId: string; config: any }): Observable<any> {
+    return this.http.post<any>(`${this.baseUrl}/validate-staged`, payload).pipe(timeout(2 * 60 * 60 * 1000));
+  }
+
+  getInvalidRecords(validationId: string, offset: number, limit: number): Observable<any> {
+    const params = { offset, limit };
+    return this.http.get<any>(`${this.baseUrl}/validation/${encodeURIComponent(validationId)}/invalid-records`, { params })
+      .pipe(timeout(30000));
+  }
+
+  revalidateStagedRecords(validationId: string, records: any[]): Observable<any> {
+    return this.http.post<any>(
+      `${this.baseUrl}/validation/${encodeURIComponent(validationId)}/revalidate`,
+      { records }
+    ).pipe(timeout(60000));
+  }
+
+  validationExportUrl(validationId: string, state: 'valid' | 'invalid' | 'duplicates'): string {
+    return `${this.baseUrl}/validation/${encodeURIComponent(validationId)}/export/${state}`;
   }
 
   revalidateData(payload: any): Observable<any> {
