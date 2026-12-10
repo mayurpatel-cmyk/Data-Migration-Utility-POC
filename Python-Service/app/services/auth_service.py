@@ -122,6 +122,7 @@ class AuthService:
             enrollment = _data(client.auth.mfa.enroll({
                 "factor_type": "totp",
                 "friendly_name": f"SureShift authenticator {secrets.token_hex(3)}",
+                "issuer": "SureShift",
             }))
             totp = _field(enrollment, "totp")
             enrollment_data = {
