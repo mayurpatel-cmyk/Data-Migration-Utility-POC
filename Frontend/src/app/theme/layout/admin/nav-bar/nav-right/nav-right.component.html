@@ -25,6 +25,10 @@
   <p class="text-muted">{{ currentUser?.email || 'User' }}</p>
   
   <hr />
+  <a [routerLink]="['/security/mfa']" class="dropdown-item">
+    <i class="ti ti-shield"></i>
+    <span>Multi-factor authentication</span>
+  </a>
   <ng-scrollbar style="height: calc(70vh - 280px)" visibility="hover">
     <a [routerLink]="['/login']" class="dropdown-item">
       <i class="ti ti-logout"></i>

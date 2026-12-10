@@ -1,0 +1,88 @@
+<div class="container py-4">
+  <div class="row justify-content-center">
+    <div class="col-xl-8 col-lg-10">
+      <div class="card shadow-sm">
+        <div class="card-body p-4">
+          <h2 class="h4 mb-2">Multi-factor authentication</h2>
+          <p class="text-muted">
+            Add an authenticator app to require a time-based code when you sign in.
+          </p>
+
+          @if (factors().length) {
+            <h3 class="h6 mt-4">Enrolled authenticators</h3>
+            <ul class="list-group mb-3">
+              @for (factor of factors(); track factor.id) {
+                @if (factor.factor_type === 'totp' && factor.status === 'verified') {
+                  <li class="list-group-item d-flex justify-content-between align-items-center">
+                    <span>{{ factor.friendly_name }} <span class="badge bg-success ms-2">Active</span></span>
+                    <button
+                      type="button"
+                      class="btn btn-outline-danger btn-sm"
+                      [disabled]="loading()"
+                      (click)="removeFactor(factor)">
+                      Remove
+                    </button>
+                  </li>
+                }
+              }
+            </ul>
+          } @else {
+            <div class="alert alert-info mt-4">
+              No authenticator is enrolled. You can continue using your current login, or set one up below.
+            </div>
+          }
+
+          @if (!enrollment()) {
+            <button
+              type="button"
+              class="btn btn-primary"
+              [disabled]="loading()"
+              (click)="startEnrollment()">
+              Set up an authenticator
+            </button>
+          } @else {
+            <div class="border rounded-3 p-3 mt-4">
+              <h3 class="h6">Scan this QR code</h3>
+              <p class="text-muted small">Scan it with your authenticator app, then enter the generated code.</p>
+              <img
+                [src]="qrCodeUrl()"
+                alt="TOTP authenticator setup QR code"
+                class="img-fluid mb-3"
+                style="max-width: 220px">
+              <p class="small mb-3">
+                Can't scan it? Enter this setup key in your authenticator:
+                <code class="user-select-all">{{ enrollment()?.secret }}</code>
+              </p>
+              <form (ngSubmit)="verifyEnrollment()">
+                <div class="form-floating mb-3">
+                  <input
+                    type="text"
+                    class="form-control"
+                    id="totpCode"
+                    inputmode="numeric"
+                    autocomplete="one-time-code"
+                    maxlength="6"
+                    [ngModel]="verificationCode()"
+                    (ngModelChange)="verificationCode.set($event)"
+                    name="totpCode"
+                    required>
+                  <label for="totpCode">Six-digit authenticator code</label>
+                </div>
+                <button type="submit" class="btn btn-primary me-2" [disabled]="loading()">
+                  Verify and enable
+                </button>
+                <button
+                  type="button"
+                  class="btn btn-outline-secondary"
+                  [disabled]="loading()"
+                  (click)="enrollment.set(null); verificationCode.set('')">
+                  Cancel
+                </button>
+              </form>
+            </div>
+          }
+        </div>
+      </div>
+    </div>
+  </div>
+</div>

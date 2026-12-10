@@ -40,6 +40,8 @@ from app.utils.web_security import (
     CSRF_COOKIE_NAME,
     CSRF_HEADER_NAME,
     COOKIE_SECURE,
+    MFA_PENDING_ACCESS_COOKIE_NAME,
+    MFA_PENDING_REFRESH_COOKIE_NAME,
     REFRESH_COOKIE_NAME,
     csrf_tokens_match,
     is_allowed_origin,
@@ -84,7 +86,12 @@ async def enforce_browser_security(request, call_next):
         if not is_allowed_origin(origin):
             return JSONResponse(status_code=403, content={"detail": "Untrusted request origin."})
 
-        if request.cookies.get(ACCESS_COOKIE_NAME) or request.cookies.get(REFRESH_COOKIE_NAME):
+        if any(request.cookies.get(name) for name in (
+            ACCESS_COOKIE_NAME,
+            REFRESH_COOKIE_NAME,
+            MFA_PENDING_ACCESS_COOKIE_NAME,
+            MFA_PENDING_REFRESH_COOKIE_NAME,
+        )):
             cookie_token = request.cookies.get(CSRF_COOKIE_NAME, "")
             header_token = request.headers.get(CSRF_HEADER_NAME, "")
             if not csrf_tokens_match(cookie_token, header_token):

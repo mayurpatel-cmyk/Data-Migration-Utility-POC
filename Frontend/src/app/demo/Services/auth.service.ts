@@ -16,6 +16,23 @@ export interface AuthResponse {
   csrf_token?: string;
   message?: string;
   user?: AuthUser;
+  mfa_required?: boolean;
+  factors?: LoginMfaFactor[];
+  factor_id?: string;
+  qr_code?: string;
+  secret?: string;
+}
+
+export interface LoginMfaFactor {
+  id: string;
+  friendly_name: string;
+}
+
+export interface MfaFactor {
+  id: string;
+  factor_type: string;
+  status: string;
+  friendly_name: string;
 }
 
 @Injectable({
@@ -40,6 +57,17 @@ export class AuthService {
       this.clearSensitiveBrowserData();
       localStorage.setItem('sureshift_browser_data_cleanup_v1', '1');
     }
+
+    // Session cookies are rejected as third-party when the API host differs from the page host
+    // (e.g. page on 127.0.0.1:4200, API on localhost:8000), which shows up as 401 on every authenticated call.
+    try {
+      if (environment.apiUrl && new URL(environment.apiUrl).hostname !== window.location.hostname) {
+        console.error(
+          `[auth] API host "${new URL(environment.apiUrl).hostname}" differs from page host "${window.location.hostname}". ` +
+          'Session cookies will be rejected; open the app on the same hostname as apiUrl.'
+        );
+      }
+    } catch { /* relative or invalid apiUrl: nothing to compare */ }
   }
 
   private clearSensitiveBrowserData(): void {
@@ -76,7 +104,7 @@ export class AuthService {
         return this.isLoggedIn();
       }),
       catchError((error) => {
-        if (error?.status === 401) {
+        if (error?.status === 401 || error?.status === 403) {
           this.currentUser.set(null);
           this.sessionInitialized.set(true);
           return of(false);
@@ -93,13 +121,55 @@ export class AuthService {
     return this.ensureCsrf().pipe(
       switchMap(() => this.http.post<AuthResponse>(`${this.apiUrl}/login`, credentials)),
       tap((response) => {
-        if (response.success) {
-          this.currentUser.set(response.user ?? null);
+        if (response.success && !response.mfa_required && response.user) {
+          this.currentUser.set(response.user);
+          this.sessionInitialized.set(true);
+          if (response.csrf_token) this.csrfToken.set(response.csrf_token);
+        } else if (response.mfa_required) {
+          this.currentUser.set(null);
+          this.sessionInitialized.set(false);
+          if (response.csrf_token) this.csrfToken.set(response.csrf_token);
+        }
+      })
+    );
+  }
+
+  verifyLoginMfa(factorId: string, code: string): Observable<AuthResponse> {
+    return this.http.post<AuthResponse>(`${this.apiUrl}/mfa/verify`, {
+      factor_id: factorId,
+      code
+    }).pipe(
+      tap((response) => {
+        if (response.success && response.user) {
+          this.currentUser.set(response.user);
           this.sessionInitialized.set(true);
           if (response.csrf_token) this.csrfToken.set(response.csrf_token);
         }
       })
     );
+  }
+
+  getMfaFactors(): Observable<{ factors: MfaFactor[] }> {
+    return this.http.get<{ factors: MfaFactor[] }>(`${this.apiUrl}/mfa/factors`);
+  }
+
+  startMfaEnrollment(): Observable<AuthResponse> {
+    return this.http.post<AuthResponse>(`${this.apiUrl}/mfa/enroll`, {});
+  }
+
+  verifyMfaEnrollment(factorId: string, code: string): Observable<AuthResponse> {
+    return this.http.post<AuthResponse>(`${this.apiUrl}/mfa/enroll/verify`, {
+      factor_id: factorId,
+      code
+    }).pipe(
+      tap((response) => {
+        if (response.csrf_token) this.csrfToken.set(response.csrf_token);
+      })
+    );
+  }
+
+  removeMfaFactor(factorId: string): Observable<AuthResponse> {
+    return this.http.delete<AuthResponse>(`${this.apiUrl}/mfa/factors/${encodeURIComponent(factorId)}`);
   }
 
   signup(data: { email: string; password: string; full_name: string }): Observable<AuthResponse> {

@@ -50,6 +50,10 @@ export const routes: Routes = [
       {
         path: 'migration-history',
         loadComponent: () => import('./demo/dashboard/Migration-history/migration-history.component').then((c) => c.MigrationHistoryComponent)
+      },
+      {
+        path: 'security/mfa',
+        loadComponent: () => import('./demo/pages/authentication/mfa-settings/mfa-settings.component').then((c) => c.MfaSettingsComponent)
       }
     ]
   },

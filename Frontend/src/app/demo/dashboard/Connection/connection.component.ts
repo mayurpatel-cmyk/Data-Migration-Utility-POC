@@ -1,4 +1,5 @@
 import { CommonModule } from '@angular/common';
+import { HttpErrorResponse } from '@angular/common/http';
 import { Component, OnInit, inject, OnDestroy, ChangeDetectorRef } from '@angular/core';
 import { FormsModule } from '@angular/forms';
 import { Router, ActivatedRoute } from '@angular/router';
@@ -76,12 +77,12 @@ export class ConnectionComponent implements OnInit, OnDestroy {
     let alreadyCleared = false; 
 
     this.authSubscription = this.route.queryParams.pipe(
-      switchMap(params => {
+      switchMap((params) => {
         const status = params['status'];
-        const crm = params['crm'];   
+        const crm = params['crm'];
 
         if (status === 'success') {
-          this.toastr.success(`${crm ? crm.toUpperCase() : 'CRM'} Connected Successfully!`);
+          this.toastr.success(`${crm ? String(crm).toUpperCase() : 'CRM'} Connected Successfully!`);
           this.router.navigate([], { relativeTo: this.route, replaceUrl: true });
         } else if (status === 'error') {
           this.toastr.error('Failed to connect to CRM. Please try again.');
@@ -94,21 +95,25 @@ export class ConnectionComponent implements OnInit, OnDestroy {
           : of(null);
         alreadyCleared = true;
 
-        return clear$.pipe(switchMap(() => this.crmAuthService.getUserConnections()));
+        return clear$.pipe(
+          switchMap(() => this.crmAuthService.getUserConnections()),
+          // catch inside the inner stream so the queryParams subscription survives a failed request
+          catchError((error: HttpErrorResponse) => {
+            console.error('Failed to load CRM connections.', error.status, error.error);
+            this.toastr.error(
+              error.status === 401
+                ? 'The server rejected your session for CRM endpoints.'
+                : 'Could not load your saved connections.'
+            );
+            return of(null);
+          })
+        );
       }),
       delay(0)
-    ).subscribe({
-      next: (connections: CrmConnection[]) => {
-        this.parseConnections(connections);
-        this.isPageLoading = false;
-        this.cdr.detectChanges();
-      },
-      error: () => {
-        console.error('Failed to load CRM connections.');
-        this.toastr.error('Could not load your saved connections.');
-        this.isPageLoading = false;
-        this.cdr.detectChanges();
-      }
+    ).subscribe((connections: CrmConnection[] | null) => {
+      if (connections) this.parseConnections(connections);
+      this.isPageLoading = false;
+      this.cdr.detectChanges();
     });
   }
 

@@ -87,16 +87,19 @@
           <h3 class="fw-bold text-dark mb-1">
             @if (isForgotPasswordMode()) { Reset Password }
             @else if (isSignUpMode()) { Create Account }
+            @else if (mfaRequired()) { Verify your identity }
             @else { Welcome Back }
           </h3>
           <p class="text-muted small">
             @if (isForgotPasswordMode()) { Enter your email to receive a secure reset link }
             @else if (isSignUpMode()) { Sign up to begin your seamless data migration }
+            @else if (mfaRequired()) { Enter the six-digit code from your authenticator app }
             @else { Log in to continue to your dashboard }
           </p>
         </div>
 
         <div class="form-container mt-4">
+          @if (!mfaRequired()) {
           @if (isSignUpMode() && !isForgotPasswordMode()) {
             <div class="form-floating mb-3 custom-floating">
               <input 
@@ -158,13 +161,45 @@
               </button>
             </div>
 
-            @if (!isSignUpMode()) {
+            @if (!isSignUpMode() && !mfaRequired()) {
               <div class="d-flex justify-content-end mb-4">
                 <a href="javascript:void(0)" (click)="isForgotPasswordMode.set(true); isSignUpMode.set(false);" class="text-decoration-none small fw-bold text-primary hover-link">
                   Forgot Password?
                 </a>
               </div>
             }
+          }
+          } @else {
+            @if (mfaFactors().length > 1) {
+              <div class="form-floating mb-3 custom-floating">
+                <select
+                  class="form-select rounded-3"
+                  id="mfaFactor"
+                  [ngModel]="selectedMfaFactorId()"
+                  (ngModelChange)="selectedMfaFactorId.set($event)"
+                  name="mfaFactor">
+                  @for (factor of mfaFactors(); track factor.id) {
+                    <option [value]="factor.id">{{ factor.friendly_name }}</option>
+                  }
+                </select>
+                <label for="mfaFactor">Authenticator</label>
+              </div>
+            }
+            <div class="form-floating mb-3 custom-floating">
+              <input
+                type="text"
+                class="form-control rounded-3"
+                id="mfaCode"
+                placeholder="123456"
+                inputmode="numeric"
+                autocomplete="one-time-code"
+                maxlength="6"
+                [ngModel]="mfaCode()"
+                (ngModelChange)="mfaCode.set($event)"
+                name="mfaCode"
+                required>
+              <label for="mfaCode"><i class="feather icon-shield me-2 text-muted"></i>Authenticator code</label>
+            </div>
           }
         </div>
 
@@ -182,10 +217,15 @@
             } @else {
               @if (isForgotPasswordMode()) { Send Reset Link <i class="feather icon-arrow-right ms-1"></i> }
               @else if (isSignUpMode()) { Create Account <i class="feather icon-user-plus ms-1"></i> }
+              @else if (mfaRequired()) { Verify Code <i class="feather icon-shield ms-1"></i> }
               @else { Log In <i class="feather icon-log-in ms-1"></i> }
             }
           </button>
         </div>
+
+        @if (mfaRequired()) {
+          <button type="button" class="btn btn-link w-100 mt-2" (click)="cancelMfa()">Back to login</button>
+        }
 
         <!-- <div class="text-center mt-4 pt-3 border-top">
           <p class="text-muted small mb-0">

@@ -8,8 +8,11 @@ from fastapi import Response
 
 ACCESS_COOKIE_NAME = "sureshift_access"
 REFRESH_COOKIE_NAME = "sureshift_refresh"
+MFA_PENDING_ACCESS_COOKIE_NAME = "sureshift_mfa_access"
+MFA_PENDING_REFRESH_COOKIE_NAME = "sureshift_mfa_refresh"
 CSRF_COOKIE_NAME = "sureshift_csrf"
 CSRF_HEADER_NAME = "x-csrf-token"
+MFA_PENDING_COOKIE_MAX_AGE = 10 * 60
 
 _environment = os.getenv("ENVIRONMENT", "development").strip().lower()
 _is_production = _environment in ("production", "prod", "staging")
@@ -126,6 +129,47 @@ def set_session_cookies(response: Response, session, csrf_token: Optional[str] =
     token = csrf_token or create_csrf_token()
     set_csrf_cookie(response, token)
     return token
+
+
+def set_mfa_pending_cookies(response: Response, session, csrf_token: Optional[str] = None) -> str:
+    for name, value in (
+        (MFA_PENDING_ACCESS_COOKIE_NAME, session.access_token),
+        (MFA_PENDING_REFRESH_COOKIE_NAME, session.refresh_token),
+    ):
+        response.set_cookie(
+            name,
+            value,
+            max_age=MFA_PENDING_COOKIE_MAX_AGE,
+            path="/api/auth/mfa",
+            secure=COOKIE_SECURE,
+            httponly=True,
+            samesite=COOKIE_SAMESITE,
+        )
+    token = csrf_token or create_csrf_token()
+    set_csrf_cookie(response, token)
+    return token
+
+
+def clear_primary_session_cookies(response: Response) -> None:
+    for name in (ACCESS_COOKIE_NAME, REFRESH_COOKIE_NAME):
+        response.delete_cookie(
+            name,
+            path="/",
+            secure=COOKIE_SECURE,
+            httponly=True,
+            samesite=COOKIE_SAMESITE,
+        )
+
+
+def clear_mfa_pending_cookies(response: Response) -> None:
+    for name in (MFA_PENDING_ACCESS_COOKIE_NAME, MFA_PENDING_REFRESH_COOKIE_NAME):
+        response.delete_cookie(
+            name,
+            path="/api/auth/mfa",
+            secure=COOKIE_SECURE,
+            httponly=True,
+            samesite=COOKIE_SAMESITE,
+        )
 
 
 def clear_session_cookies(response: Response) -> None:

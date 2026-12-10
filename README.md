@@ -50,9 +50,18 @@ set `ENVIRONMENT=production`, and provide `ALLOWED_ORIGINS` as a comma-separated
 origins. Production cookies are Secure by default; do not disable `COOKIE_SECURE`.
 
 The production Angular build uses relative `/api` and `/ws` paths. The included Nginx configuration proxies these
-to the private Python service, adds browser security headers, avoids logging query strings, and applies an edge
-rate limit to login and refresh. The Python rate limiter is process-local; use the cloud gateway/WAF rate limits
-as well when deploying multiple workers or replicas.
+to the private Python service, adds browser security headers, avoids logging query strings, and applies edge
+rate limits to login, refresh, and MFA verification. The Python rate limiter is process-local; use the cloud
+gateway/WAF rate limits as well when deploying multiple workers or replicas.
+
+### Optional authenticator MFA
+
+Users can enroll a TOTP authenticator from the account menu under **Multi-factor authentication**. Accounts with
+a verified factor must enter a current authenticator code after their password at login. Accounts without a factor
+keep the existing password-only login until they choose to enroll. Supabase access and refresh tokens remain in
+HttpOnly cookies; the short-lived pre-verification session is restricted to MFA endpoints, and protected API
+requests require an AAL2 token whenever the verified Supabase user has a TOTP factor.
+Ensure the TOTP factor type is enabled in the Supabase project's Auth MFA settings.
 
 ## Container Application
 docker build -t test-backend .

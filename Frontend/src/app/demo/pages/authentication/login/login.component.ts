@@ -3,7 +3,7 @@ import { RouterModule, Router } from '@angular/router';
 import { CommonModule } from '@angular/common';
 import { FormsModule } from '@angular/forms';
 import { ToastrService } from 'ngx-toastr';
-import { AuthService } from 'src/app/demo/Services/auth.service';
+import { AuthService, LoginMfaFactor } from 'src/app/demo/Services/auth.service';
 
 @Component({
   selector: 'app-login',
@@ -22,6 +22,10 @@ export class LoginComponent {
   isSignUpMode = signal(false);
   isForgotPasswordMode = signal(false);
   showPassword = signal(false);
+  mfaRequired = signal(false);
+  mfaFactors = signal<LoginMfaFactor[]>([]);
+  selectedMfaFactorId = signal('');
+  mfaCode = signal('');
 
   fullName = signal('');
   email = signal('');
@@ -49,6 +53,11 @@ export class LoginComponent {
   onSubmit(event: Event) {
     event.preventDefault();
     this.error.set('');
+
+    if (this.mfaRequired()) {
+      this.submitMfaCode();
+      return;
+    }
 
     if (this.isForgotPasswordMode()) {
       if (!this.email()) {
@@ -98,13 +107,57 @@ export class LoginComponent {
     this.loading.set(true);
 
     this.authService.login(loginCredentials).subscribe({
-      next: () => {
+      next: (res) => {
+        if (res.mfa_required) {
+          const factors = res.factors ?? [];
+          if (!factors.length) {
+            this.error.set('MFA is required but no authenticator is enrolled for this account.');
+            this.loading.set(false);
+            return;
+          }
+          this.mfaFactors.set(factors);
+          this.selectedMfaFactorId.set(factors[0].id);
+          this.mfaCode.set('');
+          this.password.set('');
+          this.mfaRequired.set(true);
+          this.loading.set(false);
+          return;
+        }
         this.toastr.success('Welcome back!', 'Success');
         this.loading.set(false);
         this.router.navigate(['/connection']);
       },
       error: (err) => {
         this.error.set(err.error?.detail || 'Invalid credentials.');
+        this.loading.set(false);
+      }
+    });
+  }
+
+  cancelMfa(): void {
+    this.mfaRequired.set(false);
+    this.mfaFactors.set([]);
+    this.selectedMfaFactorId.set('');
+    this.mfaCode.set('');
+    this.error.set('');
+  }
+
+  private submitMfaCode(): void {
+    if (!this.selectedMfaFactorId() || !/^\d{6}$/.test(this.mfaCode())) {
+      this.error.set('Enter the six-digit code from your authenticator app.');
+      return;
+    }
+
+    this.loading.set(true);
+    this.authService.verifyLoginMfa(this.selectedMfaFactorId(), this.mfaCode()).subscribe({
+      next: () => {
+        this.toastr.success('Welcome back!', 'Success');
+        this.loading.set(false);
+        this.router.navigate(['/connection']);
+      },
+      error: (err) => {
+        this.error.set(err.error?.detail || 'MFA verification failed. Please try again.');
+        this.mfaCode.set('');
         this.loading.set(false);
       }
     });

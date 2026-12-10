@@ -1,4 +1,4 @@
-import { HttpInterceptorFn, HttpErrorResponse } from '@angular/common/http';
+import { HttpErrorResponse, HttpInterceptorFn, HttpRequest } from '@angular/common/http';
 import { inject } from '@angular/core';
 import { Observable, throwError } from 'rxjs';
 import { catchError, finalize, map, shareReplay, switchMap } from 'rxjs/operators';
@@ -20,15 +20,23 @@ function refreshOnce(authService: AuthService): Observable<void> {
   return refresh$;
 }
 
-function isCrmSessionError(error: HttpErrorResponse): boolean {
+function errorCode(error: HttpErrorResponse): string | null {
   const detail = error?.error?.detail;
-  return !!detail && typeof detail === 'object' && detail.code === 'CRM_SESSION_EXPIRED';
+  return detail && typeof detail === 'object' ? String(detail.code ?? '') : null;
 }
 
+function withAuth(req: HttpRequest<unknown>, authService: AuthService): HttpRequest<unknown> {
+  const csrfToken = authService.csrfToken();
+  return req.clone({
+    withCredentials: true,
+    setHeaders: csrfToken ? { 'X-CSRF-Token': csrfToken } : {}
+  });
+}
 
 const PUBLIC_AUTH_SUFFIXES = [
   '/api/auth/csrf',
   '/api/auth/login',
+  '/api/auth/mfa/verify',
   '/api/auth/signup',
   '/api/auth/refresh',
   '/api/auth/logout',
@@ -41,34 +49,29 @@ export const authInterceptor: HttpInterceptorFn = (req, next) => {
   const isApiRequest = environment.apiUrl
     ? req.url.startsWith(environment.apiUrl)
     : req.url.startsWith('/') && !req.url.startsWith('//');
-  if (!isApiRequest) {
-    return next(req);
-  }
-
-  const headers: Record<string, string> = {};
-  const csrfToken = authService.csrfToken();
-  if (csrfToken) {
-    headers['X-CSRF-Token'] = csrfToken;
-  }
+  if (!isApiRequest) return next(req);
 
   if (PUBLIC_AUTH_SUFFIXES.some((suffix) => req.url.endsWith(suffix))) {
-    return next(req.clone({ withCredentials: true, setHeaders: headers }));
+    return next(withAuth(req, authService));
   }
 
-  const authReq = req.clone({ withCredentials: true, setHeaders: headers });
-
-  return next(authReq).pipe(
+  return next(withAuth(req, authService)).pipe(
     catchError((error: HttpErrorResponse) => {
-      if (error.status !== 401 || isCrmSessionError(error)) {
+      const code = errorCode(error);
+      if (code === 'MFA_REQUIRED') {
+        authService.forceLogout();
         return throwError(() => error);
       }
-
+      if (error.status !== 401 || code === 'CRM_SESSION_EXPIRED') {
+        return throwError(() => error);
+      }
       return refreshOnce(authService).pipe(
         catchError((err) => {
           authService.forceLogout();
           return throwError(() => err);
         }),
-        switchMap(() => next(authReq))
+        // rebuild the request so it carries the CSRF token rotated by /refresh
+        switchMap(() => next(withAuth(req, authService)))
       );
     })
   );

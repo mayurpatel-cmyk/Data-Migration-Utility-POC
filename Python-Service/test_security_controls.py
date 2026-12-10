@@ -1,4 +1,6 @@
 import os
+import base64
+import json
 import sqlite3
 import tempfile
 import unittest
@@ -7,8 +9,8 @@ from unittest.mock import patch
 
 from fastapi import HTTPException, Request, Response
 
-from app.api.auth_routes import LoginPayload, login
-from app.api.dependencies.auth import get_current_user
+from app.api.auth_routes import LoginPayload, TotpVerifyPayload, login, verify_login_mfa
+from app.api.dependencies.auth import get_current_user, get_user_from_token
 from app.services import oauth_state_store
 from app.services.auth_rate_limiter import enforce_auth_rate_limit, reset_auth_rate_limits
 from app.services.validation_session_access import (
@@ -18,6 +20,8 @@ from app.services.validation_session_access import (
 from app.utils.web_security import (
     ACCESS_COOKIE_NAME,
     CSRF_COOKIE_NAME,
+    MFA_PENDING_ACCESS_COOKIE_NAME,
+    MFA_PENDING_REFRESH_COOKIE_NAME,
     REFRESH_COOKIE_NAME,
     csrf_tokens_match,
     is_allowed_origin,
@@ -157,6 +161,23 @@ class CookieSessionSecurityTests(unittest.TestCase):
             "server": ("testserver", 80),
         })
 
+    @staticmethod
+    def mfa_request():
+        return Request({
+            "type": "http",
+            "http_version": "1.1",
+            "method": "POST",
+            "scheme": "http",
+            "path": "/api/auth/mfa/verify",
+            "raw_path": b"/api/auth/mfa/verify",
+            "query_string": b"",
+            "headers": [
+                (b"cookie", b"sureshift_mfa_access=pending-access; sureshift_mfa_refresh=pending-refresh")
+            ],
+            "client": ("192.0.2.10", 12345),
+            "server": ("testserver", 80),
+        })
+
     def test_login_returns_no_tokens_and_sets_httponly_session_cookies(self):
         reset_auth_rate_limits()
         session = SimpleNamespace(
@@ -171,7 +192,9 @@ class CookieSessionSecurityTests(unittest.TestCase):
         )
         response = Response()
 
-        with patch("app.api.auth_routes.AuthService.login", return_value=session):
+        with patch("app.api.auth_routes.AuthService.login", return_value=session), patch(
+            "app.api.auth_routes.AuthService.verified_totp_factors", return_value=[]
+        ):
             body = login(LoginPayload(email="user@example.com", password="not-logged"), self.request(), response)
 
         cookie_headers = response.headers.getlist("set-cookie")
@@ -183,6 +206,64 @@ class CookieSessionSecurityTests(unittest.TestCase):
         self.assertTrue(any(ACCESS_COOKIE_NAME in value and "HttpOnly" in value for value in cookie_headers))
         self.assertTrue(any(REFRESH_COOKIE_NAME in value and "HttpOnly" in value for value in cookie_headers))
         self.assertFalse(any(CSRF_COOKIE_NAME in value and "HttpOnly" in value for value in cookie_headers))
+
+    def test_login_with_totp_does_not_issue_a_normal_session(self):
+        reset_auth_rate_limits()
+        session = SimpleNamespace(
+            access_token="access-secret",
+            refresh_token="refresh-secret",
+            expires_in=900,
+            user=SimpleNamespace(id="user-1", email="user@example.com", user_metadata={}),
+        )
+        factor = SimpleNamespace(id="factor-1", friendly_name="Phone")
+        response = Response()
+
+        with patch("app.api.auth_routes.AuthService.login", return_value=session), patch(
+            "app.api.auth_routes.AuthService.verified_totp_factors", return_value=[factor]
+        ):
+            body = login(LoginPayload(email="user@example.com", password="not-logged"), self.request(), response)
+
+        cookie_headers = response.headers.getlist("set-cookie")
+        self.assertTrue(body["mfa_required"])
+        self.assertNotIn("access_token", body)
+        self.assertNotIn("refresh_token", body)
+        self.assertTrue(any(MFA_PENDING_ACCESS_COOKIE_NAME in value and "HttpOnly" in value for value in cookie_headers))
+        self.assertTrue(any(MFA_PENDING_REFRESH_COOKIE_NAME in value and "HttpOnly" in value for value in cookie_headers))
+        self.assertTrue(any(ACCESS_COOKIE_NAME in value and "Max-Age=0" in value for value in cookie_headers))
+        self.assertFalse(any(
+            value.startswith(f"{ACCESS_COOKIE_NAME}=") and "Max-Age=900" in value
+            for value in cookie_headers
+        ))
+
+    def test_mfa_verification_promotes_pending_session_to_normal_cookies(self):
+        reset_auth_rate_limits()
+        claims = base64.urlsafe_b64encode(json.dumps({"aal": "aal2"}).encode()).decode().rstrip("=")
+        session = SimpleNamespace(
+            access_token=f"header.{claims}.signature",
+            refresh_token="aal2-refresh",
+            expires_in=900,
+            user=SimpleNamespace(id="user-1", email="user@example.com", user_metadata={}),
+        )
+        response = Response()
+
+        with patch(
+            "app.api.auth_routes.AuthService.verified_totp_factors",
+            return_value=[SimpleNamespace(id="factor-1")],
+        ), patch(
+            "app.api.auth_routes.AuthService.challenge_and_verify_totp",
+            return_value=session,
+        ):
+            body = verify_login_mfa(
+                TotpVerifyPayload(factor_id="factor-1", code="123456"),
+                self.mfa_request(),
+                response,
+            )
+
+        cookie_headers = response.headers.getlist("set-cookie")
+        self.assertEqual(body["user"]["id"], "user-1")
+        self.assertTrue(any(ACCESS_COOKIE_NAME in value and f"header.{claims}.signature" in value for value in cookie_headers))
+        self.assertTrue(any(REFRESH_COOKIE_NAME in value and "aal2-refresh" in value for value in cookie_headers))
+        self.assertTrue(any(MFA_PENDING_ACCESS_COOKIE_NAME in value and "Max-Age=0" in value for value in cookie_headers))
 
     def test_login_rate_limit_is_applied(self):
         reset_auth_rate_limits()
@@ -215,6 +296,53 @@ class CookieSessionSecurityTests(unittest.TestCase):
         with self.assertRaises(HTTPException) as raised:
             get_current_user(request)
         self.assertEqual(raised.exception.status_code, 401)
+
+    def test_mfa_enrolled_users_require_an_aal2_token(self):
+        claims = base64.urlsafe_b64encode(json.dumps({"aal": "aal1"}).encode()).decode().rstrip("=")
+        token = f"header.{claims}.signature"
+        user = SimpleNamespace(id="user-1")
+
+        with patch("app.api.dependencies.auth._cached_user", return_value=(user, True)):
+            with self.assertRaises(HTTPException) as raised:
+                get_user_from_token(token)
+
+        self.assertEqual(raised.exception.status_code, 403)
+
+    def test_mfa_enrolled_users_can_use_an_aal2_token(self):
+        claims = base64.urlsafe_b64encode(json.dumps({"aal": "aal2"}).encode()).decode().rstrip("=")
+        token = f"header.{claims}.signature"
+        user = SimpleNamespace(id="user-1")
+
+        with patch("app.api.dependencies.auth._cached_user", return_value=(user, True)):
+            self.assertIs(get_user_from_token(token), user)
+
+    def test_verified_totp_factor_is_detected_from_verified_supabase_user(self):
+        claims = base64.urlsafe_b64encode(json.dumps({"aal": "aal1"}).encode()).decode().rstrip("=")
+        token = f"header.{claims}.signature"
+        user = SimpleNamespace(
+            id="user-1",
+            factors=[SimpleNamespace(factor_type="totp", status="verified")],
+        )
+
+        with patch("app.api.dependencies.auth._cached_user", return_value=None), patch(
+            "app.api.dependencies.auth.call_with_retry",
+            return_value=SimpleNamespace(user=user),
+        ):
+            with self.assertRaises(HTTPException) as raised:
+                get_user_from_token(token)
+
+        self.assertEqual(raised.exception.status_code, 403)
+
+    def test_users_without_verified_totp_keep_aal1_access(self):
+        claims = base64.urlsafe_b64encode(json.dumps({"aal": "aal1"}).encode()).decode().rstrip("=")
+        token = f"header.{claims}.signature"
+        user = SimpleNamespace(id="user-1", factors=[])
+
+        with patch("app.api.dependencies.auth._cached_user", return_value=None), patch(
+            "app.api.dependencies.auth.call_with_retry",
+            return_value=SimpleNamespace(user=user),
+        ):
+            self.assertIs(get_user_from_token(token), user)
 
     def test_csrf_requires_matching_cookie_and_header(self):
         self.assertTrue(csrf_tokens_match("same-token", "same-token"))

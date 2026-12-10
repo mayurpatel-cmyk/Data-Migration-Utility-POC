@@ -1,6 +1,6 @@
 # SureShift — API Reference
 
-REST + WebSocket endpoints, grouped by route file. Protected REST routes use `current_user = Depends(get_current_user)`; `/ws/migrate` and `/ws/validate-stream` validate an `authToken` in their first JSON message. Auth endpoints and `POST /api/python/extract-headers` are public. Use HTTPS/WSS outside local development.
+REST + WebSocket endpoints, grouped by route file. Protected REST routes use `current_user = Depends(get_current_user)`; `/ws/migrate` and `/ws/validate-stream` validate an `authToken` in their first JSON message. Login, signup, refresh, and password-reset endpoints are public; MFA login verification requires a short-lived pending session, and MFA factor management is authenticated. `POST /api/python/extract-headers` is public. Use HTTPS/WSS outside local development.
 
 For domain terms used below (dedupe key, self/cross-reference, staging session, etc.), see `GLOSSARY.md`. For the system this API sits in front of, see `ARCHITECTURE.md`.
 
@@ -13,8 +13,13 @@ These routes are mounted under `/api/auth`.
 | Method and path | Request | Notes |
 |---|---|---|
 | `POST /api/auth/signup` | `{"email","password","full_name"}` | Creates a Supabase Auth user |
-| `POST /api/auth/login` | `{"email","password"}` | Returns access token, refresh token, and user profile |
-| `POST /api/auth/refresh` | `{"refresh_token"}` | Exchanges the refresh token for a new session |
+| `POST /api/auth/login` | `{"email","password"}` | Sets HttpOnly session cookies; when the account has a verified TOTP factor, returns `mfa_required` and does not issue the normal session yet |
+| `POST /api/auth/mfa/verify` | `{"factor_id","code"}` | Verifies login TOTP and then issues the normal HttpOnly session cookies |
+| `GET /api/auth/mfa/factors` | None | Authenticated; lists the user's MFA factors |
+| `POST /api/auth/mfa/enroll` | No body | Authenticated; returns TOTP QR code and setup secret |
+| `POST /api/auth/mfa/enroll/verify` | `{"factor_id","code"}` | Verifies initial TOTP enrollment |
+| `DELETE /api/auth/mfa/factors/{factor_id}` | None | Authenticated with AAL2 when a verified factor is enrolled |
+| `POST /api/auth/refresh` | Refresh cookie | Exchanges the HttpOnly refresh cookie for a new session |
 | `POST /api/auth/logout` | No body | Signs out the current Supabase client |
 | `POST /api/auth/forgot-password` | `{"email"}` | Sends password-reset email when applicable |
 | `PUT /api/auth/update-email` | `{"new_email"}` | Authenticated; sends email confirmation |

@@ -16,6 +16,8 @@ _MAX_BUCKETS = 10_000
 _LIMITS = {
     "login": (5, 15 * 60),
     "refresh": (30, 60),
+    "mfa-verify": (5, 15 * 60),
+    "mfa-enroll": (5, 15 * 60),
     "signup": (5, 60 * 60),
     "forgot-password": (5, 60 * 60),
 }

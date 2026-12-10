@@ -17,7 +17,7 @@ router = APIRouter()
 # ROUTE 1: FAST HEADER EXTRACTION (CSV/EXCEL)
 # ==========================================
 @router.post("/api/python/extract-headers")
-async def extract_headers(file: UploadFile = File(...)):
+async def extract_headers(file: UploadFile = File(...), current_user=Depends(get_current_user)):
     ext = os.path.splitext(file.filename)[1].lower()
     
     temp_file = tempfile.NamedTemporaryFile(delete=False, suffix=ext)
@@ -70,7 +70,8 @@ async def extract_headers(file: UploadFile = File(...)):
 @router.post("/api/python/validate")
 async def validate_batch(
     file: UploadFile = File(...),
-    config: str = Form(...) 
+    config: str = Form(...),
+    current_user=Depends(get_current_user),
 ):
     try:
         payload = json.loads(config)
@@ -199,7 +200,7 @@ async def validate_batch(
 # ROUTE 3: QUICK RE-VALIDATION (JSON)
 # ==========================================
 @router.post("/api/python/revalidate")
-async def revalidate_batch_json(request: Request):
+async def revalidate_batch_json(request: Request, current_user=Depends(get_current_user)):
     payload = await request.json()
     records = payload.get("records", [])
     mappings = payload.get("mappings", [])
