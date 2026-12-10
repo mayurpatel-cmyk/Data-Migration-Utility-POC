@@ -33,7 +33,9 @@ python -m pip install -r requirements.txt
 ## Running the Application
 1. FRONTEND: ng serve
 2. PYTHON(Linux): uvicorn app.main:app --reload --port 8000
-3. PYTHON(Windows): py -m uvicorn app.main:app --reload --port 8000
+3. PYTHON(Windows): py -m uvicorn app.main:app --reload --port 8000   
+py -m uvicorn app.main:app --reload --port 8000 --ws-max-size 786432000
+
 4. ollama pull mxbai-embed-large
 
 ## Running the Ollama

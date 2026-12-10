@@ -1,4 +1,5 @@
 import asyncio
+import logging
 import sys
 import ssl
 import os
@@ -65,6 +66,8 @@ async def lifespan(app: FastAPI):
     await asyncio.gather(*background_tasks, return_exceptions=True)
 
 
+logger = logging.getLogger(__name__)
+
 app = FastAPI(title="Migration Engine", lifespan=lifespan)
 
 # =========================================================
@@ -84,6 +87,7 @@ async def enforce_browser_security(request, call_next):
     if request.method not in ("GET", "HEAD", "OPTIONS"):
         origin = request.headers.get("origin")
         if not is_allowed_origin(origin):
+            logger.warning("403 %s %s: untrusted origin %r (allowed=%s)", request.method, request.url.path, origin, list(ALLOWED_ORIGINS))
             return JSONResponse(status_code=403, content={"detail": "Untrusted request origin."})
 
         if any(request.cookies.get(name) for name in (
@@ -95,6 +99,10 @@ async def enforce_browser_security(request, call_next):
             cookie_token = request.cookies.get(CSRF_COOKIE_NAME, "")
             header_token = request.headers.get(CSRF_HEADER_NAME, "")
             if not csrf_tokens_match(cookie_token, header_token):
+                logger.warning(
+                    "403 %s %s: CSRF mismatch (cookie present=%s, header present=%s, equal=%s)",
+                    request.method, request.url.path, bool(cookie_token), bool(header_token), cookie_token == header_token,
+                )
                 return JSONResponse(status_code=403, content={"detail": "CSRF validation failed."})
 
     response = await call_next(request)
@@ -127,9 +135,12 @@ if __name__ == "__main__":
     import uvicorn
 
     uvicorn.run(
-        "main:app",
-        host="0.0.0.0",
-        port=int(os.getenv("PORT", 8000)),
-        reload=os.getenv("ENVIRONMENT", "development").lower() in ("local", "development", "dev"),
-        ws_max_size=64 * 1024 * 1024,  # 64MB, up from 16MB default — large CSV migrate payloads over /ws/migrate need this
-    )
+    "main:app",
+    host="0.0.0.0",
+    port=int(os.getenv("PORT", 8000)),
+    reload=os.getenv("ENVIRONMENT", "development").lower() in ("local", "development", "dev"),
+    # Use 512MB for raw binary/text, or 750MB if the CSV is wrapped in JSON/Base64
+    ws_max_size=750 * 1024 * 1024,  
+    ws_ping_interval=30,
+    ws_ping_timeout=120,  # Prevents timeout while server parses the 500MB payload
+)

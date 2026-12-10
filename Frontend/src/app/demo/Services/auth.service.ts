@@ -154,14 +154,18 @@ export class AuthService {
   }
 
   startMfaEnrollment(): Observable<AuthResponse> {
-    return this.http.post<AuthResponse>(`${this.apiUrl}/mfa/enroll`, {});
+    return this.ensureCsrf().pipe(
+      switchMap(() => this.http.post<AuthResponse>(`${this.apiUrl}/mfa/enroll`, {}))
+    );
   }
 
   verifyMfaEnrollment(factorId: string, code: string): Observable<AuthResponse> {
-    return this.http.post<AuthResponse>(`${this.apiUrl}/mfa/enroll/verify`, {
-      factor_id: factorId,
-      code
-    }).pipe(
+    return this.ensureCsrf().pipe(
+      switchMap(() => this.http.post<AuthResponse>(`${this.apiUrl}/mfa/enroll/verify`, {
+        factor_id: factorId,
+        code
+      }))
+    ).pipe(
       tap((response) => {
         if (response.csrf_token) this.csrfToken.set(response.csrf_token);
       })
@@ -169,7 +173,9 @@ export class AuthService {
   }
 
   removeMfaFactor(factorId: string): Observable<AuthResponse> {
-    return this.http.delete<AuthResponse>(`${this.apiUrl}/mfa/factors/${encodeURIComponent(factorId)}`);
+    return this.ensureCsrf().pipe(
+      switchMap(() => this.http.delete<AuthResponse>(`${this.apiUrl}/mfa/factors/${encodeURIComponent(factorId)}`))
+    );
   }
 
   signup(data: { email: string; password: string; full_name: string }): Observable<AuthResponse> {
