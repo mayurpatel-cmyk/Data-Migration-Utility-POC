@@ -2,12 +2,26 @@ import os
 import sqlite3
 import tempfile
 import unittest
+from types import SimpleNamespace
 from unittest.mock import patch
 
+from fastapi import HTTPException, Request, Response
+
+from app.api.auth_routes import LoginPayload, login
+from app.api.dependencies.auth import get_current_user
 from app.services import oauth_state_store
+from app.services.auth_rate_limiter import enforce_auth_rate_limit, reset_auth_rate_limits
 from app.services.validation_session_access import (
     set_validation_session_owner,
     validation_session_is_owned,
+)
+from app.utils.web_security import (
+    ACCESS_COOKIE_NAME,
+    CSRF_COOKIE_NAME,
+    REFRESH_COOKIE_NAME,
+    csrf_tokens_match,
+    is_allowed_origin,
+    redact_sensitive_text,
 )
 from app.utils.csv_safety import (
     spreadsheet_safe_cell,
@@ -125,6 +139,94 @@ class CsvFormulaSafetyTests(unittest.TestCase):
             spreadsheet_safe_row({"=Header": "=HYPERLINK(url)"}),
             {"=Header": "'=HYPERLINK(url)"},
         )
+
+
+class CookieSessionSecurityTests(unittest.TestCase):
+    @staticmethod
+    def request():
+        return Request({
+            "type": "http",
+            "http_version": "1.1",
+            "method": "POST",
+            "scheme": "http",
+            "path": "/api/auth/login",
+            "raw_path": b"/api/auth/login",
+            "query_string": b"",
+            "headers": [],
+            "client": ("192.0.2.10", 12345),
+            "server": ("testserver", 80),
+        })
+
+    def test_login_returns_no_tokens_and_sets_httponly_session_cookies(self):
+        reset_auth_rate_limits()
+        session = SimpleNamespace(
+            access_token="access-secret",
+            refresh_token="refresh-secret",
+            expires_in=900,
+            user=SimpleNamespace(
+                id="user-1",
+                email="user@example.com",
+                user_metadata={"full_name": "Test User"},
+            ),
+        )
+        response = Response()
+
+        with patch("app.api.auth_routes.AuthService.login", return_value=session):
+            body = login(LoginPayload(email="user@example.com", password="not-logged"), self.request(), response)
+
+        cookie_headers = response.headers.getlist("set-cookie")
+        self.assertNotIn("token", body)
+        self.assertNotIn("refresh_token", body)
+        self.assertIn(ACCESS_COOKIE_NAME, "\n".join(cookie_headers))
+        self.assertIn(REFRESH_COOKIE_NAME, "\n".join(cookie_headers))
+        self.assertIn(CSRF_COOKIE_NAME, "\n".join(cookie_headers))
+        self.assertTrue(any(ACCESS_COOKIE_NAME in value and "HttpOnly" in value for value in cookie_headers))
+        self.assertTrue(any(REFRESH_COOKIE_NAME in value and "HttpOnly" in value for value in cookie_headers))
+        self.assertFalse(any(CSRF_COOKIE_NAME in value and "HttpOnly" in value for value in cookie_headers))
+
+    def test_login_rate_limit_is_applied(self):
+        reset_auth_rate_limits()
+        request = self.request()
+        for _ in range(5):
+            enforce_auth_rate_limit(request, "login", "user@example.com")
+        with self.assertRaises(HTTPException) as raised:
+            enforce_auth_rate_limit(request, "login", "user@example.com")
+        self.assertEqual(raised.exception.status_code, 429)
+        reset_auth_rate_limits()
+
+    def test_origin_check_requires_an_explicit_allowed_origin(self):
+        self.assertTrue(is_allowed_origin("http://localhost:4200"))
+        self.assertFalse(is_allowed_origin("https://attacker.example"))
+        self.assertFalse(is_allowed_origin(None))
+
+    def test_authentication_uses_the_cookie_not_an_authorization_header(self):
+        request = Request({
+            "type": "http",
+            "http_version": "1.1",
+            "method": "GET",
+            "scheme": "http",
+            "path": "/api/session",
+            "raw_path": b"/api/session",
+            "query_string": b"",
+            "headers": [(b"authorization", b"Bearer javascript-visible-token")],
+            "client": ("192.0.2.10", 12345),
+            "server": ("testserver", 80),
+        })
+        with self.assertRaises(HTTPException) as raised:
+            get_current_user(request)
+        self.assertEqual(raised.exception.status_code, 401)
+
+    def test_csrf_requires_matching_cookie_and_header(self):
+        self.assertTrue(csrf_tokens_match("same-token", "same-token"))
+        self.assertFalse(csrf_tokens_match("cookie-token", "header-token"))
+        self.assertFalse(csrf_tokens_match("", "header-token"))
+
+    def test_log_redaction_masks_oauth_tokens_and_secret_fields(self):
+        message = 'Authorization: Bearer abc.def; "refresh_token":"refresh-secret"; client_secret=secret'
+        redacted = redact_sensitive_text(message)
+        self.assertNotIn("abc.def", redacted)
+        self.assertNotIn("refresh-secret", redacted)
+        self.assertNotIn("client_secret=secret", redacted)
 
 
 if __name__ == "__main__":

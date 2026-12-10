@@ -64,7 +64,7 @@ def _live_identity(crm: str, creds: Dict[str, Any]) -> Optional[str]:
                 if res.status_code == 200:
                     value = res.json().get("portalId")
     except (httpx.HTTPError, ValueError, KeyError, IndexError, TypeError, AttributeError) as exc:
-        logger.warning("[ORG] could not read the %s org id: %s", crm, exc)
+        logger.warning("[ORG] could not read the %s org id (%s).", crm, type(exc).__name__)
         value = None
 
     value = str(value).strip().lower() if value else None

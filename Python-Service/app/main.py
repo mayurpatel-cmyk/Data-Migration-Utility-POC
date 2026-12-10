@@ -23,6 +23,7 @@ if sys.platform == "win32":
 
 from fastapi import FastAPI
 from fastapi.middleware.cors import CORSMiddleware
+from fastapi.responses import JSONResponse
 from app.api.validation_routes import router as validation_router
 from app.api.migration_routes import router as migration_router
 from app.api.auth_routes import router as auth_router
@@ -33,6 +34,16 @@ from app.api.file_migration_routes import router as file_migration_router
 from app.api.run_routes import router as run_router
 from app.services.staging_cleanup_service import run_staging_cleanup_loop
 from app.services.network_probe_service import run_network_probe_loop
+from app.utils.web_security import (
+    ACCESS_COOKIE_NAME,
+    ALLOWED_ORIGINS,
+    CSRF_COOKIE_NAME,
+    CSRF_HEADER_NAME,
+    COOKIE_SECURE,
+    REFRESH_COOKIE_NAME,
+    csrf_tokens_match,
+    is_allowed_origin,
+)
 
 
 # =========================================================
@@ -57,19 +68,38 @@ app = FastAPI(title="Migration Engine", lifespan=lifespan)
 # =========================================================
 # CORS
 # =========================================================
-ALLOWED_ORIGINS = [
-    origin.strip()
-    for origin in os.getenv("ALLOWED_ORIGINS", "http://localhost:4200").split(",")
-    if origin.strip()
-]
-
 app.add_middleware(
     CORSMiddleware,
-    allow_origins=ALLOWED_ORIGINS,
+    allow_origins=list(ALLOWED_ORIGINS),
     allow_credentials=True,
-    allow_methods=["*"],
-    allow_headers=["*"],
+    allow_methods=["GET", "POST", "PUT", "PATCH", "DELETE", "OPTIONS"],
+    allow_headers=["Content-Type", CSRF_HEADER_NAME],
 )
+
+
+@app.middleware("http")
+async def enforce_browser_security(request, call_next):
+    if request.method not in ("GET", "HEAD", "OPTIONS"):
+        origin = request.headers.get("origin")
+        if not is_allowed_origin(origin):
+            return JSONResponse(status_code=403, content={"detail": "Untrusted request origin."})
+
+        if request.cookies.get(ACCESS_COOKIE_NAME) or request.cookies.get(REFRESH_COOKIE_NAME):
+            cookie_token = request.cookies.get(CSRF_COOKIE_NAME, "")
+            header_token = request.headers.get(CSRF_HEADER_NAME, "")
+            if not csrf_tokens_match(cookie_token, header_token):
+                return JSONResponse(status_code=403, content={"detail": "CSRF validation failed."})
+
+    response = await call_next(request)
+    response.headers["X-Content-Type-Options"] = "nosniff"
+    response.headers["X-Frame-Options"] = "DENY"
+    response.headers["Referrer-Policy"] = "strict-origin-when-cross-origin"
+    response.headers["Permissions-Policy"] = "camera=(), microphone=(), geolocation=()"
+    if request.url.path.startswith("/api/auth/"):
+        response.headers["Cache-Control"] = "no-store"
+    if COOKIE_SECURE:
+        response.headers["Strict-Transport-Security"] = "max-age=31536000; includeSubDomains"
+    return response
 
 app.include_router(metadata_router)
 app.include_router(migration_router)

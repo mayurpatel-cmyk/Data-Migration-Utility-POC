@@ -55,6 +55,9 @@
               "outputHashing": "all",
               "optimization": {
                 "scripts": true,
+                "fonts": {
+                  "inline": false
+                },
                 "styles": {
                   "minify": true,
                   "inlineCritical": false

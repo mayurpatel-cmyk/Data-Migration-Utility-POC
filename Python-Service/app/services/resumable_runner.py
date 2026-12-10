@@ -15,6 +15,7 @@ from app.services.crm_service import is_crm_session_expired
 from app.services.payload_builder import PayloadBuilderService
 from app.services.resilience.retry import ApiQuotaExhausted, CircuitOpen, OUTCOME_UNKNOWN, idempotent_posts
 from app.services.store import RowResult, RunStore, TARGET_RESULT_KEYS
+from app.utils.web_security import redact_sensitive_text
 
 logger = logging.getLogger(__name__)
 
@@ -106,7 +107,8 @@ class ResumableRunner:
                 return
             except sqlite3.OperationalError as exc: 
                 last = exc
-                logger.error("[RUNNER] checkpoint write failed (attempt %d/%d): %s", attempt, self.CHECKPOINT_RETRIES, exc)
+                logger.error("[RUNNER] checkpoint write failed (attempt %d/%d): %s",
+                             attempt, self.CHECKPOINT_RETRIES, type(exc).__name__)
                 if attempt < self.CHECKPOINT_RETRIES:
                     await asyncio.sleep(delay)
                     delay = min(delay * 2, 15.0)
@@ -307,7 +309,7 @@ class ResumableRunner:
 
     async def _on_segment_failure(self, spec: PassSpec, items: List[Dict[str, Any]], idxs: List[int], exc: Exception) -> None:
         detail = exc.detail if isinstance(exc, HTTPException) else str(exc)
-        message = f"{type(exc).__name__}: {detail}"
+        message = redact_sensitive_text(f"{type(exc).__name__}: {detail}")
         logger.warning("[RUNNER] %s pass %s segment of %d failed: %s", spec.target_object, spec.pass_name, len(idxs), message)
 
         remaining_items = items
@@ -364,8 +366,9 @@ class ResumableRunner:
                 looked_up = True
             except _PROPAGATE:
                 raise
-            except Exception:
-                logger.warning("[RUNNER] lookup of %d unconfirmed write(s) failed; they stay failed rows", len(unknown), exc_info=True)
+            except Exception as exc:
+                logger.warning("[RUNNER] lookup of %d unconfirmed write(s) failed (%s); they stay failed rows",
+                               len(unknown), type(exc).__name__)
 
         out: List[RowResult] = []
         for r in results:

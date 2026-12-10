@@ -116,8 +116,8 @@ export class MigrationDashboardComponent implements OnInit, OnDestroy {
         this.lastUpdated.set(new Date());
         this.isAnalyticsLoading.set(false);
       },
-      error: (err) => {
-        console.error('Failed to load analytics summary', err);
+      error: () => {
+        console.error('Failed to load analytics summary.');
         this.analytics.set(null);
         this.analyticsErrorMessage.set('Unable to load analytics right now.');
         this.isAnalyticsLoading.set(false);

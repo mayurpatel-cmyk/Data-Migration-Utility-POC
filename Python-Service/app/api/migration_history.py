@@ -1,13 +1,14 @@
 import logging
 from typing import Any, Dict, List, Optional
 
-from fastapi import APIRouter, Depends, Header, HTTPException, Query
+from fastapi import APIRouter, Depends, HTTPException, Query, Request
 
 from app.api.dependencies.auth import get_current_user
 from app.services.analytics_service import AnalyticsService
 from app.services.audit_service import AuditService
 from app.utils.config import supabase
 from app.utils.db_retry import execute_with_retry
+from app.utils.web_security import ACCESS_COOKIE_NAME
 
 logger = logging.getLogger(__name__)
 
@@ -81,7 +82,7 @@ def get_migration_history(
                           start_date=start_date, end_date=end_date)
         return {"success": True, "history": rows}
     except Exception as e:
-        logger.error("Failed to fetch migration history for user %s: %s", current_user.id, e)
+        logger.error("Failed to fetch migration history for user %s (%s).", current_user.id, type(e).__name__)
         raise HTTPException(status_code=500, detail="Failed to fetch migration history.")
 
 
@@ -100,7 +101,7 @@ def get_validation_history(
                           start_date=start_date, end_date=end_date)
         return {"success": True, "history": rows}
     except Exception as e:
-        logger.error("Failed to fetch validation history for user %s: %s", current_user.id, e)
+        logger.error("Failed to fetch validation history for user %s (%s).", current_user.id, type(e).__name__)
         raise HTTPException(status_code=500, detail="Failed to fetch validation history.")
 
 
@@ -123,19 +124,19 @@ def get_analytics_summary(
         validation_rows = _fetch_all("validation_history", current_user.id, VALIDATION_ANALYTICS_COLUMNS, **filters)
         return {"success": True, **AnalyticsService.build_dashboard(migration_rows, validation_rows)}
     except Exception as e:
-        logger.error("Failed to build analytics summary for user %s: %s", current_user.id, e)
+        logger.error("Failed to build analytics summary for user %s (%s).", current_user.id, type(e).__name__)
         raise HTTPException(status_code=500, detail="Failed to build analytics summary.")
 
 
 @router.post("/api/migration-history/sync-pending")
-def sync_pending_reports(current_user=Depends(get_current_user), authorization: str = Header(None)):
+def sync_pending_reports(request: Request, current_user=Depends(get_current_user)):
     """Finishes report uploads / history rows that were queued on the server while the network was blocking
     Supabase. Cheap no-op when nothing is queued, so the history page can call it on every load."""
-    token = (authorization or "").removeprefix("Bearer ").strip()
+    token = request.cookies.get(ACCESS_COOKIE_NAME)
     if not token:
         raise HTTPException(status_code=401, detail="Missing bearer token.")
     try:
         return {"success": True, **AuditService.flush_pending_reports(current_user.id, token)}
     except Exception as e:
-        logger.error("Failed to sync pending reports for user %s: %s", current_user.id, e)
+        logger.error("Failed to sync pending reports for user %s (%s).", current_user.id, type(e).__name__)
         raise HTTPException(status_code=500, detail="Failed to sync pending reports.")

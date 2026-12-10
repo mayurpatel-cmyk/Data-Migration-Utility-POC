@@ -5,7 +5,7 @@ import traceback
 import logging
 import time
 from fastapi import APIRouter, WebSocket, WebSocketDisconnect, HTTPException, Depends
-from app.api.dependencies.auth import get_current_user
+from app.api.dependencies.auth import get_current_user, get_user_from_token
 from app.services.validator_service import process_validation_batch
 from app.utils.config import supabase
 from app.services.crm_service import CrmService, is_crm_session_expired, crm_session_expired
@@ -37,6 +37,7 @@ from app.services import run_recovery
 from app.services.resumable_runner import (
     ResumableRunner, PassSpec, RunInterrupted, DiskSpaceLow, CheckpointWriteFailed,
 )
+from app.utils.web_security import ACCESS_COOKIE_NAME, is_allowed_origin
 
 import uuid
 import sqlite3
@@ -454,14 +455,18 @@ def _format_results_for_ui(success, errors, skipped):
 async def websocket_migration(ws: WebSocket):
     """
     mode = "start" (default) | "resume" | "retry_failed"
-      start        payload: {queue|job fields, authToken}                -> new run, replies {runId} first
-      resume       payload: {authToken, runId, mode:"resume"}            -> continues an interrupted run
-      retry_failed payload: {authToken, runId, mode:"retry_failed"}      -> child run of a completed run, failed rows only
-      restart      payload: {authToken, runId, mode:"restart", acknowledgeDuplicates?} -> fresh run, same configuration
+      start        payload: {queue|job fields}                -> new run, replies {runId} first
+      resume       payload: {runId, mode:"resume"}            -> continues an interrupted run
+      retry_failed payload: {runId, mode:"retry_failed"}      -> child run of a completed run, failed rows only
+      restart      payload: {runId, mode:"restart", acknowledgeDuplicates?} -> fresh run, same configuration
     The run may belong to a colleague connected to the same org(s); RunAccess authorizes by org identity.
     """
+    if not is_allowed_origin(ws.headers.get("origin")):
+        await ws.close(code=1008)
+        return
     await ws.accept()
     websocket = _SafeSocket(ws)
+    auth_token = ws.cookies.get(ACCESS_COOKIE_NAME)
     store = None
     heartbeat_task = None
     lock_owner = uuid.uuid4().hex
@@ -481,17 +486,18 @@ async def websocket_migration(ws: WebSocket):
             return
 
         raw_queue = payload.get("queue") or [payload]
-        auth_token = payload.get("authToken") or raw_queue[0].get("authToken")
-
-        user_res = supabase.auth.get_user(auth_token)
-        if not user_res or not user_res.user:
+        try:
+            user = get_user_from_token(auth_token) if auth_token else None
+        except HTTPException:
+            user = None
+        if not user:
             await websocket.send_json({"log": "FATAL: Invalid or expired session.", "status": "Failed"})
             await websocket.close()
             return
 
-        user_id = user_res.user.id
-        user_email = getattr(user_res.user, "email", None)
-        user_name = (getattr(user_res.user, "user_metadata", None) or {}).get("full_name")
+        user_id = user.id
+        user_email = getattr(user, "email", None)
+        user_name = (getattr(user, "user_metadata", None) or {}).get("full_name")
 
         # ---------------- run lifecycle ----------------
         if mode == "start":
@@ -1183,19 +1189,25 @@ async def websocket_migration(ws: WebSocket):
 # ==========================================
 @router.websocket("/ws/validate-stream")
 async def websocket_validate_stream(websocket: WebSocket):
+    if not is_allowed_origin(websocket.headers.get("origin")):
+        await websocket.close(code=1008)
+        return
     await websocket.accept()
     
     try:
         payload = await websocket.receive_json()
-        auth_token = payload.get("authToken")
-        user_res = supabase.auth.get_user(auth_token)
-        if not user_res or not user_res.user:
+        auth_token = websocket.cookies.get(ACCESS_COOKIE_NAME)
+        try:
+            user = get_user_from_token(auth_token) if auth_token else None
+        except HTTPException:
+            user = None
+        if not user:
             await websocket.send_json({"log": "FATAL: Invalid or expired session.", "status": "Validation Failed"})
             await websocket.close()
             return
-        user_id = user_res.user.id
-        user_email = getattr(user_res.user, "email", None)
-        user_name = (getattr(user_res.user, "user_metadata", None) or {}).get("full_name")
+        user_id = user.id
+        user_email = getattr(user, "email", None)
+        user_name = (getattr(user, "user_metadata", None) or {}).get("full_name")
 
         is_revalidation = payload.get("isRevalidation", False)
         session_id = payload.get("sessionId", "")

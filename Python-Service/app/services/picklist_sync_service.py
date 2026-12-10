@@ -272,7 +272,7 @@ class PicklistSyncService:
             try:
                 session.svs_names = await session.metadata_list_names("StandardValueSet")
             except PicklistSyncError as e:
-                logger.warning("listMetadata(StandardValueSet) failed: %s", e)
+                logger.warning("listMetadata(StandardValueSet) failed (%s).", type(e).__name__)
                 session.svs_names = []
         return session.svs_names
 
@@ -289,7 +289,7 @@ class PicklistSyncService:
                 f"AND QualifiedApiName = '{_soql_escape(field_name)}'"
             )
         except PicklistSyncError as e:
-            logger.debug("EntityParticle lookup failed for %s.%s: %s", obj, field_name, e)
+            logger.debug("EntityParticle lookup failed for %s.%s (%s).", obj, field_name, type(e).__name__)
             return None
 
         value_type = ((recs[0].get("ValueTypeId") if recs else None) or "").strip()
@@ -298,7 +298,7 @@ class PicklistSyncService:
         try:
             return value_type if await cls._standard_value_set_exists(session, value_type) else None
         except PicklistSyncError as e:
-            logger.debug("StandardValueSet verification failed for %s: %s", value_type, e)
+            logger.debug("StandardValueSet verification failed for %s (%s).", value_type, type(e).__name__)
             return None
 
     @classmethod
@@ -606,7 +606,7 @@ class PicklistSyncService:
                     await send_log(f"[{target_object}] Picklist Sync: verified {tgt_name} values are active.")
             except (PicklistSyncError, httpx.HTTPError) as e:
                 failed[tgt_name] = str(e)
-                logger.warning("Picklist sync failed for %s.%s: %s", target_object, tgt_name, e)
+                logger.warning("Picklist sync failed for %s.%s (%s).", target_object, tgt_name, type(e).__name__)
                 await send_log(f"[{target_object}] Picklist Sync failed for {tgt_name}: {e}")
 
         return {"created": created, "failed": failed}

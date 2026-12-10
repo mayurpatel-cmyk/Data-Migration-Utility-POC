@@ -12,6 +12,7 @@ import { ActivatedRoute, Router } from '@angular/router';
 import { DataTransferService } from 'src/app/services/data-transfer.service';
 import { MappingApiService } from 'src/app/services/mapping-api.service';
 import { csvEscapeCell, toSpreadsheetSafeCsv } from 'src/app/utils/csv-safety';
+import { createApiWebSocketUrl } from 'src/app/services/api-url.util';
 
 interface MappingMeta {
   csvField: string;
@@ -905,7 +906,7 @@ export class DefaultComponent implements OnInit, OnDestroy {
             processNextChunk();
           },
           error: (error: any) => {
-            console.error('[FRONTEND ERROR]: AI Chunk failed:', error);
+            console.error('[FRONTEND ERROR]: AI Chunk failed.');
             this.isAutoMapping = false;
             this.mappings.forEach((m) => (m._isAiProcessing = false));
             this.mappings = [...this.mappings];
@@ -1750,18 +1751,13 @@ export class DefaultComponent implements OnInit, OnDestroy {
 
         this.authService.refreshToken().subscribe({
           next: () => {
-            const baseUrl = 'http://localhost:8000';
-            const wsUrl = baseUrl.replace(/^http/, 'ws') + '/ws/migrate';
-            const ws = new WebSocket(wsUrl);
+            const ws = new WebSocket(createApiWebSocketUrl('/ws/migrate'));
 
             ws.onopen = () => {
               this.activeJobStatus = `Connection established. Preparing payload...`;
               this.cdr.detectChanges();
 
-              const token = localStorage.getItem('supabase_token') || '';
-
               const payload = {
-                authToken: token,
                 queue: this.migrationQueue.map((job) => {
                   let parsedSourceRecords = undefined;
 

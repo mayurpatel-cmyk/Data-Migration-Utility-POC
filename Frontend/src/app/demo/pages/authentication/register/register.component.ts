@@ -37,8 +37,6 @@ export class RegisterComponent {
     this.submitted.set(true);
     this.error.set('');
     event.preventDefault();
-    const credentials = this.registerModel();
-    console.log('register user logged in with:', credentials);
     this.cd.detectChanges();
   }
 }

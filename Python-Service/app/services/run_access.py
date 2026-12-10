@@ -83,8 +83,8 @@ class RunAccess:
             run_id = os.path.basename(path)[:-3]
             try:
                 store = RunStore.open_shared(run_id, user_id)
-            except Exception:
-                logger.warning("[RECOVERY] cannot open %s", path, exc_info=True)
+            except Exception as exc:
+                logger.warning("[RECOVERY] cannot open %s (%s).", path, type(exc).__name__)
                 continue
             try:
                 meta = store.run_meta()

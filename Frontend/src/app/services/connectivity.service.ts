@@ -2,6 +2,7 @@ import { Injectable, computed, inject, signal } from '@angular/core';
 import { Subject } from 'rxjs';
 import { ActiveToast, ToastrService } from 'ngx-toastr';
 import { environment } from 'src/environments/environment';
+import { AuthService } from '../demo/Services/auth.service';
 
 export type ConnectivityStatus = 'online' | 'offline' | 'server-unavailable';
 
@@ -16,6 +17,7 @@ const OVERLAY_GRACE_MS = 5_000;
 @Injectable({ providedIn: 'root' })
 export class ConnectivityService {
   private readonly toastr = inject(ToastrService);
+  private readonly authService = inject(AuthService);
 
   private readonly _status = signal<ConnectivityStatus>('online');
   private readonly _attempts = signal(0);
@@ -81,7 +83,14 @@ export class ConnectivityService {
 
   async guardedFetch(input: RequestInfo | URL, init?: RequestInit): Promise<Response> {
     try {
-      const response = await fetch(input, init);
+      const headers = new Headers(init?.headers);
+      const csrfToken = this.authService.csrfToken();
+      if (csrfToken) headers.set('X-CSRF-Token', csrfToken);
+      const response = await fetch(input, {
+        ...init,
+        credentials: 'include',
+        headers
+      });
       if (TRANSIENT_HTTP_STATUSES.has(response.status)) {
         void this.reportFailure();
       } else {

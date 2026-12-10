@@ -5,15 +5,12 @@ import threading
 import time
 from typing import Any, Dict, Optional, Tuple
 
-from fastapi import HTTPException, Security
-from fastapi.security import HTTPBearer, HTTPAuthorizationCredentials
+from fastapi import HTTPException, Request
 
 from app.utils.config import supabase
 from app.utils.db_retry import call_with_retry, is_transient_network_error
 
 logger = logging.getLogger(__name__)
-
-security = HTTPBearer()
 
 # One Supabase /auth/v1/user round-trip PER request is wasteful, and under a burst of concurrent requests (page
 # load, repeated filter clicks) a socket error such as WinError 10035 was reported as "Authentication failed" (401),
@@ -50,9 +47,7 @@ def _remember(key: str, user: Any) -> None:
         _cache[key] = (time.monotonic() + CACHE_TTL_SECONDS, user)
 
 
-def get_current_user(credentials: HTTPAuthorizationCredentials = Security(security)):
-    token = credentials.credentials
-
+def get_user_from_token(token: str):
     key = _cache_key(token)
     cached = _cached_user(key)
     if cached is not None:
@@ -73,7 +68,22 @@ def get_current_user(credentials: HTTPAuthorizationCredentials = Security(securi
         raise
     except Exception as e:
         if is_transient_network_error(e):
-            logger.warning("Token verification could not reach Supabase after retries: %s", e)
+            logger.warning("Token verification could not reach Supabase after retries (%s).", type(e).__name__)
             raise HTTPException(status_code=503, detail="Authentication service is temporarily unreachable. Please retry.")
-        logger.warning("Token verification failed: %s", e)
+        logger.warning("Token verification failed (%s).", type(e).__name__)
         raise HTTPException(status_code=401, detail="Authentication failed.")
+
+
+def invalidate_token(token: Optional[str]) -> None:
+    if token:
+        with _cache_lock:
+            _cache.pop(_cache_key(token), None)
+
+
+def get_current_user(request: Request):
+    from app.utils.web_security import ACCESS_COOKIE_NAME
+
+    token = request.cookies.get(ACCESS_COOKIE_NAME)
+    if not token:
+        raise HTTPException(status_code=401, detail="Not authenticated.")
+    return get_user_from_token(token)

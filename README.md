@@ -10,8 +10,8 @@ SureShift is system-to-system migration engine that connects directly to your CR
 - **Backend (Main):** Python
 
 ##  Project Structure
-├── frontend/          # Angular client application
-└── python_service/    # Python data processing main backend server
+├── Frontend/          # Angular client application and Nginx reverse proxy
+└── Python-Service/    # FastAPI migration backend
 
 ##  Prerequisites
 Make sure you have the following installed on your local machine:
@@ -23,16 +23,12 @@ Make sure you have the following installed on your local machine:
 Before running the application, install the dependencies for each part of the stack.
 
 1. Frontend
-cd frontend 
+cd Frontend
 npm install
 
 2. PYTHON
-cd Python_service
-pip install -U -r requirements.txt (Linux)
-pip install -U -r requirements.txt (Windows)
-
-pip install -U -r requirements.txt
-pip freeze > requirements.lock.txt
+cd ..\Python-Service
+python -m pip install -r requirements.txt
 
 ## Running the Application
 1. FRONTEND: ng serve
@@ -42,6 +38,21 @@ pip freeze > requirements.lock.txt
 
 ## Running the Ollama
 ollama pull mxbai-embed-large
+
+## Local environment and session security
+
+Copy `Python-Service/.env.example` to `Python-Service/.env` and add your local Supabase and CRM OAuth settings.
+Do not commit `.env` or paste its values into tickets, logs, or chat. The Compose setup requires this file.
+
+Browser sessions use HttpOnly access/refresh cookies. For local development, the API allows the local Angular
+origins and the cookies are not marked Secure because the local server uses HTTP. Production must use HTTPS,
+set `ENVIRONMENT=production`, and provide `ALLOWED_ORIGINS` as a comma-separated list of exact HTTPS frontend
+origins. Production cookies are Secure by default; do not disable `COOKIE_SECURE`.
+
+The production Angular build uses relative `/api` and `/ws` paths. The included Nginx configuration proxies these
+to the private Python service, adds browser security headers, avoids logging query strings, and applies an edge
+rate limit to login and refresh. The Python rate limiter is process-local; use the cloud gateway/WAF rate limits
+as well when deploying multiple workers or replicas.
 
 ## Container Application
 docker build -t test-backend .

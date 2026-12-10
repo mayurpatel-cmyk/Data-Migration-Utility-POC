@@ -1,8 +1,8 @@
 import { Injectable, inject } from '@angular/core';
-import { HttpClient, HttpHeaders } from '@angular/common/http';
+import { HttpClient, HttpErrorResponse } from '@angular/common/http';
 import { Observable } from 'rxjs';
+import { ToastrService } from 'ngx-toastr';
 import { environment } from 'src/environments/environment';
-import { AuthService } from '../demo/Services/auth.service';
 
 export interface CrmConnection {
   id?: string;
@@ -24,19 +24,12 @@ export interface CrmConnection {
 })
 export class CrmAuthService {
   private http = inject(HttpClient);
-  private authService = inject(AuthService);
+  private toastr = inject(ToastrService);
 
   private apiBaseUrl = `${environment.apiUrl}/api/crm`;
 
-  private getAuthHeaders(): HttpHeaders {
-    const token = this.authService.currentUser() ?? '';
-    return new HttpHeaders().set('Authorization', `Bearer ${token}`);
-  }
-
   getUserConnections(): Observable<CrmConnection[]> {
-    return this.http.get<CrmConnection[]>(`${this.apiBaseUrl}/connections`, {
-      headers: this.getAuthHeaders()
-    });
+    return this.http.get<CrmConnection[]>(`${this.apiBaseUrl}/connections`);
   }
 
   connectCrm(crmId: string, side: 'source' | 'target', subdomain?: string, region?: string, environment: string = 'production'): void {
@@ -54,7 +47,7 @@ export class CrmAuthService {
       requestUrl += `&environment=${encodeURIComponent(environment)}`;
     }
 
-    this.http.get<{ url: string }>(requestUrl, { headers: this.getAuthHeaders() }).subscribe({
+    this.http.get<{ url: string }>(requestUrl).subscribe({
       next: (response) => {
         if (response?.url) {
           window.location.href = response.url;
@@ -62,15 +55,17 @@ export class CrmAuthService {
           console.error(`Backend failed to generate a valid OAuth URL for ${crmId}.`);
         }
       },
-      error: (err) => {
-        console.error(`Failed to initialize ${crmId} authentication path:`, err);
+      error: (error: HttpErrorResponse) => {
+        const reason = error.status === 401
+          ? 'Your SureShift session is missing or expired. Sign in to SureShift again.'
+          : `The request failed${error.status ? ` with HTTP ${error.status}` : ''}.`;
+        console.error(`Failed to initialize ${safeCrmId} ${side} CRM authentication: ${reason}`);
+        this.toastr.error(reason, 'CRM authentication could not start');
       }
     });
   }
 
   disconnectCrm(side: 'source' | 'target'): Observable<any> {
-    return this.http.delete(`${this.apiBaseUrl}/connections/${side}`, {
-      headers: this.getAuthHeaders()
-    });
+    return this.http.delete(`${this.apiBaseUrl}/connections/${side}`);
   }
 }

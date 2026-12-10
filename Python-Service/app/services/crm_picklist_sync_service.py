@@ -354,7 +354,7 @@ class _SalesforceProvider(_BaseProvider):
                 try:
                     await PicklistSyncService._add_to_record_types(session, obj, field, added)
                 except Exception as e:  # never fail the whole sync because record-type assignment failed
-                    logger.warning("Record type assignment failed for %s.%s: %s", obj, field, e)
+                    logger.warning("Record type assignment failed for %s.%s (%s).", obj, field, type(e).__name__)
         return added
 
 
@@ -480,7 +480,7 @@ class MultiCrmPicklistSyncService:
                 created[tgt_name] = added
                 await send_log(f"[{target_object}] Picklist Sync: {tgt_name} updated ({len(added)} value(s) added).")
             except PicklistSyncError as e:
-                logger.warning("Picklist sync failed for %s.%s: %s", target_object, tgt_name, e)
+                logger.warning("Picklist sync failed for %s.%s (%s).", target_object, tgt_name, type(e).__name__)
                 await send_log(f"[{target_object}] Picklist Sync failed for {tgt_name}: {e}")
                 failed[tgt_name] = str(e)
 
@@ -680,7 +680,7 @@ class MultiCrmPicklistSyncService:
                 created[tgt_name] = added
                 await send_log(f"[{target_object}] Picklist Sync: {tgt_name} updated ({len(added)} value(s) added or re-activated).")
             except (PicklistSyncError, httpx.HTTPError) as e:
-                logger.warning("CSV picklist sync failed for %s.%s: %s", target_object, tgt_name, e)
+                logger.warning("CSV picklist sync failed for %s.%s (%s).", target_object, tgt_name, type(e).__name__)
                 failed[tgt_name] = str(e)
                 await send_log(f"[{target_object}] Picklist Sync failed for {tgt_name}: {e}")
 

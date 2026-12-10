@@ -1,10 +1,10 @@
 services:
   angular-frontend:
     build:
-      context: ./frontend
-      dockerfile: Dockerfile.prod
+      context: ./Frontend
+      dockerfile: Dockerfile
     ports:
-      - "80:80"
+      - "127.0.0.1:80:80"
     networks:
       - migration-net
     depends_on:
@@ -13,16 +13,22 @@ services:
     restart: unless-stopped
 
   python-engine:
-    build: ./backend-python
-    ports:
-      - "8000:8000"
+    build: ./Python-Service
+    env_file:
+      - ./Python-Service/.env
     environment:
-      - FASTAPI_ENV=production
-      - OLLAMA_BASE_URL=http://ollama:11434/api
-      - EMBEDDING_MODEL=mxbai-embed-large
-      - CORS_ALLOWED_ORIGINS=http://localhost,http://localhost:4200
+      ENVIRONMENT: development
+      COOKIE_SECURE: "false"
+      TRUST_PROXY_HEADERS: "true"
+      ALLOWED_ORIGINS: http://localhost,http://127.0.0.1,http://localhost:4200,http://127.0.0.1:4200
+      ANGULAR_FRONTEND_URL: http://localhost
+      FASTAPI_BACKEND_URL: http://localhost
+      OLLAMA_BASE_URL: http://ollama:11434/api
+      EMBEDDING_MODEL: mxbai-embed-large
     networks:
       - migration-net
+    expose:
+      - "8000"
     depends_on:
       ollama-pull:
         condition: service_completed_successfully
@@ -36,8 +42,6 @@ services:
 
   ollama:
     image: ollama/ollama:latest
-    ports:
-      - "11434:11434"          # remove if you don't need host access to Ollama directly
     volumes:
       - ollama-data:/root/.ollama
     networks:

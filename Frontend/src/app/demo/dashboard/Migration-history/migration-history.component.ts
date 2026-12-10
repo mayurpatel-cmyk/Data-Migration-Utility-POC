@@ -137,8 +137,8 @@ export class MigrationHistoryComponent implements OnInit, OnDestroy {
         this.lastUpdated.set(new Date());
         this.reinitIcons();
       },
-      error: (err) => {
-        console.error('Failed to load history', err);
+      error: () => {
+        console.error('Failed to load history.');
         this.errorMessage.set('Unable to load audit logs. Please try again later.');
         this.isLoading.set(false);
       }

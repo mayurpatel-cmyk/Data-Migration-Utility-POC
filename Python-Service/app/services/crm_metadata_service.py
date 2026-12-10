@@ -167,7 +167,7 @@ class CrmMetadataService:
                             "label": custom_obj.get("title", custom_obj["key"])
                         })
         except Exception as e:
-            print(f"Notice: Network error fetching Zendesk custom objects: {str(e)}")
+            print(f"Notice: Network error fetching Zendesk custom objects ({type(e).__name__}).")
             
         return sorted(objects, key=lambda x: x["label"])
 

@@ -603,7 +603,7 @@ export class DataValidationComponent implements OnInit, OnDestroy {
             processNextChunk();
           },
           error: (error: any) => {
-            console.error('[FRONTEND ERROR]: AI Chunk failed:', error);
+            console.error('[FRONTEND ERROR]: AI Chunk failed.');
             this.isAutoMapping = false;
             this.mappings.forEach(m => (m._isAiProcessing = false));
             this.mappings = [...this.mappings];
@@ -1084,8 +1084,8 @@ export class DataValidationComponent implements OnInit, OnDestroy {
 
         this.toastr.info(`You can now edit the mapping rules for ${this.selectedObject}.`, 'Edit Mode');
       },
-      error: (err) => {
-        console.error("Field Fetch Error:", err);
+      error: () => {
+        console.error("Field Fetch Error.");
         this.toastr.error('Failed to load fields for editing.', 'Error');
         this.isLoadingObjects = false;
       }
@@ -1306,8 +1306,8 @@ export class DataValidationComponent implements OnInit, OnDestroy {
         this.toastr.warning('Records still contain errors. Please review them.', 'Still Invalid');
       }
 
-    } catch (error: any) {
-      console.error("Re-validation Error:", error);
+    } catch {
+      console.error("Re-validation Error.");
       this.toastr.error(`Re-validation failed for ${job.targetObject}.`, 'Server Error');
     }
 
@@ -1395,9 +1395,9 @@ export class DataValidationComponent implements OnInit, OnDestroy {
             mapping.isLoadingParentFields = false;
             this.cdr.detectChanges();
           },
-          error: (err) => {
+          error: () => {
             mapping.isLoadingParentFields = false;
-            console.error("Parent Field Fetch Error:", err);
+            console.error("Parent Field Fetch Error.");
             this.toastr.error(`Failed to load fields for parent object: ${parentObj}`);
             this.cdr.detectChanges();
           }

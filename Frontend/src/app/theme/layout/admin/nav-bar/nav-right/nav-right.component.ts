@@ -4,6 +4,7 @@ import { CommonModule } from '@angular/common';
 import { Subscription } from 'rxjs';
 import { filter } from 'rxjs/operators';
 import { SharedModule } from 'src/app/theme/shared/shared.module';
+import { AuthService } from 'src/app/demo/Services/auth.service';
 
 @Component({
   selector: 'app-nav-right',
@@ -19,7 +20,8 @@ export class NavRightComponent implements OnInit, OnDestroy {
 
   constructor(
     private cdr: ChangeDetectorRef,
-    private router: Router
+    private router: Router,
+    private authService: AuthService
   ) {}
 
   ngOnInit(): void {
@@ -43,22 +45,8 @@ export class NavRightComponent implements OnInit, OnDestroy {
 
   getUserData(): void {
     this.isLoading = true;
-    
-    // Read the user directly from local storage 
-    const storedUser = localStorage.getItem('supabase_user');
-    
-    if (storedUser) {
-      try {
-        this.currentUser = JSON.parse(storedUser);
-      } catch (error) {
-        console.error('Failed to parse user data from local storage', error);
-        this.currentUser = null;
-      }
-    } else {
-      this.currentUser = null;
-    }
-
+    this.currentUser = this.authService.currentUser();
     this.isLoading = false;
-    this.cdr.detectChanges(); 
+    this.cdr.detectChanges();
   }
 }

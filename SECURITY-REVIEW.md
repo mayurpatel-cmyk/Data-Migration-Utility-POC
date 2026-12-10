@@ -34,6 +34,23 @@ The four findings have been addressed in the current source:
 
 The OAuth state store uses a local SQLite file shared by workers on the same backend host. A deployment with multiple backend hosts must use a shared transactional state store or route each OAuth callback to the host that created the state; a local SQLite file is not a cross-host store.
 
+### Browser session and deployment hardening
+
+The browser no longer receives Supabase access or refresh tokens in JSON or stores them in `localStorage`. The
+backend sets host-only HttpOnly session cookies; unsafe browser requests require an allowed `Origin` and a
+matching CSRF cookie/header. WebSocket connections use the session cookie and are checked against the configured
+origins. Production startup requires exact HTTPS `ALLOWED_ORIGINS`, and production cookies cannot disable Secure.
+
+The production frontend build uses relative API/WebSocket paths behind the included Nginx reverse proxy. Nginx
+sets CSP and other browser security headers, applies login/refresh rate limits, and uses an access-log format that
+omits query strings and request headers. Legacy browser auth tokens are removed; saved query history and mapping
+data are cleared once during upgrade and again at logout.
+
+The Python rate limiter is per process and is not sufficient as the only control for a multi-worker or
+multi-replica public deployment. Configure equivalent or stronger limits at the cloud WAF/API gateway and keep
+the backend private. Production deployment, TLS termination, live CORS configuration, Supabase policies, and
+CRM provider settings still require deployment-specific verification.
+
 ## Certification and assurance
 
 This source review cannot confirm ISO 27001 certification or certify that the application is secure. ISO 27001 certification applies to an organization's Information Security Management System (ISMS), its defined scope, and audited operational evidence—not merely to source code. Certification requires independent assessment and evidence for organizational controls such as risk management, access reviews, incident response, asset and supplier management, secure development, monitoring, business continuity, training, and audit processes.

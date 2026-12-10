@@ -5,14 +5,13 @@ import { catchError, finalize, map, shareReplay, switchMap } from 'rxjs/operator
 import { AuthService } from './auth.service';
 import { environment } from 'src/environments/environment';
 
-let refresh$: Observable<string> | null = null;
+let refresh$: Observable<void> | null = null;
 
-function refreshOnce(authService: AuthService): Observable<string> {
+function refreshOnce(authService: AuthService): Observable<void> {
   if (!refresh$) {
     refresh$ = authService.refreshToken().pipe(
-      map((res: any) => {
-        if (!res?.token) throw new Error('Token refresh returned no token');
-        return res.token as string;
+      map((res) => {
+        if (!res?.success) throw new Error('Token refresh failed.');
       }),
       finalize(() => { refresh$ = null; }),
       shareReplay(1)
@@ -28,6 +27,7 @@ function isCrmSessionError(error: HttpErrorResponse): boolean {
 
 
 const PUBLIC_AUTH_SUFFIXES = [
+  '/api/auth/csrf',
   '/api/auth/login',
   '/api/auth/signup',
   '/api/auth/refresh',
@@ -38,34 +38,37 @@ const PUBLIC_AUTH_SUFFIXES = [
 export const authInterceptor: HttpInterceptorFn = (req, next) => {
   const authService = inject(AuthService);
 
-  if (!req.url.startsWith(environment.apiUrl)) {
+  const isApiRequest = environment.apiUrl
+    ? req.url.startsWith(environment.apiUrl)
+    : req.url.startsWith('/') && !req.url.startsWith('//');
+  if (!isApiRequest) {
     return next(req);
+  }
+
+  const headers: Record<string, string> = {};
+  const csrfToken = authService.csrfToken();
+  if (csrfToken) {
+    headers['X-CSRF-Token'] = csrfToken;
   }
 
   if (PUBLIC_AUTH_SUFFIXES.some((suffix) => req.url.endsWith(suffix))) {
-    return next(req);
+    return next(req.clone({ withCredentials: true, setHeaders: headers }));
   }
 
-  let token = authService.currentUser();
-  if (token === 'null' || token === 'undefined' || !token) {
-    token = null;
-  }
-
-  const authReq = token ? req.clone({ setHeaders: { Authorization: `Bearer ${token}` } }) : req;
+  const authReq = req.clone({ withCredentials: true, setHeaders: headers });
 
   return next(authReq).pipe(
     catchError((error: HttpErrorResponse) => {
-      if (error.status !== 401 || !token || isCrmSessionError(error)) {
+      if (error.status !== 401 || isCrmSessionError(error)) {
         return throwError(() => error);
       }
 
       return refreshOnce(authService).pipe(
-        // Only a failed *refresh* ends the app session -- not a failure of the retried request.
         catchError((err) => {
           authService.forceLogout();
           return throwError(() => err);
         }),
-        switchMap((newToken) => next(req.clone({ setHeaders: { Authorization: `Bearer ${newToken}` } })))
+        switchMap(() => next(authReq))
       );
     })
   );

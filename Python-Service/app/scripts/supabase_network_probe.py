@@ -31,7 +31,7 @@ def step(name, fn):
         print(f"  OK    {name:<34} {time.time() - start:5.1f}s  {detail or ''}")
         return True
     except Exception as exc:
-        print(f"  FAIL  {name:<34} {time.time() - start:5.1f}s  {type(exc).__name__}: {exc}")
+        print(f"  FAIL  {name:<34} {time.time() - start:5.1f}s  {type(exc).__name__}")
         return False
 
 

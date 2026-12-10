@@ -75,8 +75,8 @@ class SureShiftPDF(FPDF):
                 logo_w = logo_h * (800 / 300)  # source logo's aspect ratio
                 self.image(logo_path, x=8, y=4, h=logo_h)
                 logo_drawn = True
-            except Exception:
-                logger.warning("Could not embed logo at %s -- falling back to text.", logo_path, exc_info=True)
+            except Exception as exc:
+                logger.warning("Could not embed logo at %s (%s) -- falling back to text.", logo_path, type(exc).__name__)
                 logo_drawn = False
 
         title_x = 8 + logo_w + 6 if logo_drawn else 10
@@ -369,7 +369,7 @@ class AuditService:
         except Exception as exc:
             if is_transient_network_error(exc) or not AuditService._is_missing_column_error(exc):
                 raise
-            logger.warning("[AUDIT] migration_history has no run_type columns yet (%s); saving the standard row.", exc)
+            logger.warning("[AUDIT] migration_history has no run_type columns yet (%s); saving the standard row.", type(exc).__name__)
             res = call_with_retry(lambda: client.table("migration_history").insert(history_row).execute(),
                                   max_retries=4, base_delay=1.0, label="migration_history insert (standard)")
         data = getattr(res, "data", None) or []
@@ -464,8 +464,9 @@ class AuditService:
                         AuditService._insert_history(client, meta["history_row"], meta["optional_columns"])
                     shutil.rmtree(workdir, ignore_errors=True)
                     result["synced"] += 1
-                except Exception:
-                    logger.warning("[AUDIT] Pending report %s still can't be synced; will try again later.", name, exc_info=True)
+                except Exception as exc:
+                    logger.warning("[AUDIT] Pending report %s still can't be synced (%s); will try again later.",
+                                   name, type(exc).__name__)
                     try:  # keep upload progress so finished artifacts aren't re-sent
                         with open(meta_path, "w", encoding="utf-8") as f:
                             json.dump(meta, f)
@@ -700,8 +701,8 @@ class AuditService:
             # The network works right now: also finish anything an earlier (blocked) run left behind.
             try:
                 AuditService.flush_pending_reports(user_id, auth_token)
-            except Exception:
-                logger.warning("[AUDIT] Could not flush earlier pending reports.", exc_info=True)
+            except Exception as exc:
+                logger.warning("[AUDIT] Could not flush earlier pending reports (%s).", type(exc).__name__)
         return urls
 
     # ==========================================

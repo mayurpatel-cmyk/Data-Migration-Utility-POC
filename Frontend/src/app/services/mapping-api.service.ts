@@ -1,6 +1,6 @@
 /* eslint-disable @typescript-eslint/no-explicit-any */
 import { Injectable, inject } from '@angular/core';
-import { HttpClient, HttpHeaders, HttpParams } from '@angular/common/http';
+import { HttpClient, HttpParams } from '@angular/common/http';
 import { Observable, timeout } from 'rxjs';
 import { environment } from 'src/environments/environment';
 
@@ -9,20 +9,12 @@ import { environment } from 'src/environments/environment';
 })
 export class MappingApiService {
   private http = inject(HttpClient);
-  private baseUrl = environment.apiUrl ? `${environment.apiUrl}/api` : 'http://localhost:8000/api';
-
-  private getAuthHeaders(): HttpHeaders {
-    const token = localStorage.getItem('supabase_token') || '';
-    return new HttpHeaders({
-      'Authorization': `Bearer ${token}`
-    });
-  }
+  private baseUrl = `${environment.apiUrl}/api`;
 
   getObjects(crmId: string, role: 'source' | 'target'): Observable<any[]> {
     const params = new HttpParams().set('role', role);
     
     return this.http.get<any[]>(`${this.baseUrl}/metadata/${crmId.toLowerCase()}/objects`, {
-      headers: this.getAuthHeaders(),
       params: params
     }).pipe(timeout(30000));
   }
@@ -32,7 +24,6 @@ export class MappingApiService {
     const params = new HttpParams().set('role', role);
     
     return this.http.get<any>(`${this.baseUrl}/metadata/${crmId.toLowerCase()}/fields/${objectName}`, {
-      headers: this.getAuthHeaders(),
       params: params
     }).pipe(timeout(30000));
   }
@@ -43,9 +34,6 @@ export class MappingApiService {
     {
       sourceFields: sourceFields,
       targetFields: targetFields
-    },
-    {
-      headers: this.getAuthHeaders()
     }
   );
 }

@@ -103,8 +103,8 @@ export class ConnectionComponent implements OnInit, OnDestroy {
         this.isPageLoading = false;
         this.cdr.detectChanges();
       },
-      error: (err) => {
-        console.error('Failed to load CRM connections', err);
+      error: () => {
+        console.error('Failed to load CRM connections.');
         this.toastr.error('Could not load your saved connections.');
         this.isPageLoading = false;
         this.cdr.detectChanges();

@@ -48,8 +48,8 @@ def call_with_retry(fn: Callable[[], T], *, max_retries: int = 3, base_delay: fl
             if not is_transient_network_error(exc):
                 raise
             last_exc = exc
-            logger.warning("[NET] %s: connection error on attempt %d/%d (%s: %s)",
-                           label, attempt, max_retries, type(exc).__name__, exc)
+            logger.warning("[NET] %s: connection error on attempt %d/%d (%s)",
+                           label, attempt, max_retries, type(exc).__name__)
             if attempt < max_retries:
                 time.sleep(base_delay * attempt)
     assert last_exc is not None

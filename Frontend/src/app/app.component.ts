@@ -24,8 +24,12 @@ export class AppComponent {
 
   @HostListener('window:pageshow', ['$event'])
   onPageShow(event: PageTransitionEvent): void {
-    if (event.persisted && !this.authService.isLoggedIn()) {
-      this.router.navigate(['/login'], { replaceUrl: true });
+    if (event.persisted) {
+      this.authService.ensureSession().subscribe((isLoggedIn) => {
+        if (!isLoggedIn) {
+          this.router.navigate(['/login'], { replaceUrl: true });
+        }
+      });
     }
   }
 }

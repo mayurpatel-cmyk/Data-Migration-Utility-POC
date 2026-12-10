@@ -1,5 +1,5 @@
 import { Injectable } from '@angular/core';
-import { HttpClient, HttpHeaders, HttpParams } from '@angular/common/http';
+import { HttpClient, HttpParams } from '@angular/common/http';
 import { Observable, MonoTypeOperatorFunction, retry, throwError, timer } from 'rxjs';
 import { environment } from 'src/environments/environment';
 
@@ -133,16 +133,9 @@ function retryTransient<T>(maxRetries = 2, baseDelayMs = 400): MonoTypeOperatorF
 @Injectable({ providedIn: 'root' })
 export class MigrationApiService {
 
-  private baseUrl = environment.apiUrl ? `${environment.apiUrl}/api` : 'http://localhost:8000/api';
+  private baseUrl = `${environment.apiUrl}/api`;
 
   constructor(private http: HttpClient) {}
-
-  private getAuthHeaders(): HttpHeaders {
-    const token = localStorage.getItem('supabase_token') || '';
-    return new HttpHeaders({
-      'Authorization': `Bearer ${token}`
-    });
-  }
 
   private buildParams(filters?: HistoryFilters): HttpParams {
     let params = new HttpParams();
@@ -158,21 +151,21 @@ export class MigrationApiService {
   getMigrationHistory(filters?: HistoryFilters): Observable<{ success: boolean; history: MigrationHistoryRecord[] }> {
     return this.http.get<{ success: boolean; history: MigrationHistoryRecord[] }>(
       `${this.baseUrl}/migration-history`,
-      { params: this.buildParams(filters), headers: this.getAuthHeaders() }
+      { params: this.buildParams(filters) }
     ).pipe(retryTransient());
   }
 
   getValidationHistory(filters?: HistoryFilters): Observable<{ success: boolean; history: ValidationHistoryRecord[] }> {
     return this.http.get<{ success: boolean; history: ValidationHistoryRecord[] }>(
       `${this.baseUrl}/validation-history`,
-      { params: this.buildParams(filters), headers: this.getAuthHeaders() }
+      { params: this.buildParams(filters) }
     ).pipe(retryTransient());
   }
 
   getAnalyticsSummary(filters?: HistoryFilters): Observable<{ success: boolean } & AnalyticsSummary> {
     return this.http.get<{ success: boolean } & AnalyticsSummary>(
       `${this.baseUrl}/analytics/summary`,
-      { params: this.buildParams(filters), headers: this.getAuthHeaders() }
+      { params: this.buildParams(filters) }
     ).pipe(retryTransient());
   }
 
@@ -180,8 +173,7 @@ export class MigrationApiService {
   syncPendingReports(): Observable<{ success: boolean; synced: number; remaining: number }> {
     return this.http.post<{ success: boolean; synced: number; remaining: number }>(
       `${this.baseUrl}/migration-history/sync-pending`,
-      {},
-      { headers: this.getAuthHeaders() }
+      {}
     );
   }
 }

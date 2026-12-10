@@ -3,7 +3,7 @@ import { Component, OnInit, inject, ChangeDetectorRef, NgZone, HostListener, OnD
 import { takeUntilDestroyed } from '@angular/core/rxjs-interop';
 import { FormsModule } from '@angular/forms';
 import { Router } from '@angular/router';
-import { forkJoin, of, Subject } from 'rxjs';
+import { forkJoin, of, Subject, firstValueFrom } from 'rxjs';
 import { takeUntil, catchError, take } from 'rxjs/operators';
 import { MappingApiService } from 'src/app/services/mapping-api.service';
 import { ToastrService } from 'ngx-toastr';
@@ -14,6 +14,7 @@ import { HttpClient } from '@angular/common/http';
 import { AuthService } from 'src/app/demo/Services/auth.service';
 import { CrmAuthService } from 'src/app/services/CrmAuthService.service';
 import { ConnectivityService } from 'src/app/services/connectivity.service';
+import { createApiWebSocketUrl } from 'src/app/services/api-url.util';
 import { csvEscapeCell } from 'src/app/utils/csv-safety';
 import {
   CrmSide,
@@ -513,8 +514,7 @@ get fileMigrationNotes(): string[] {
   async loadMigratedParents(): Promise<void> {
     try {
       const res = await this.connectivity.guardedFetch(
-        `${environment.apiUrl}/api/metadata/migrated-parents?sourceCrm=${this.sourceCrmId}&targetCrm=${this.targetCrmId}`,
-        { headers: { Authorization: `Bearer ${localStorage.getItem('supabase_token') || ''}` } }
+        `${environment.apiUrl}/api/metadata/migrated-parents?sourceCrm=${this.sourceCrmId}&targetCrm=${this.targetCrmId}`
       );
       this.migratedParents = res.ok ? (await res.json()).parents || {} : {};
     } catch {
@@ -778,9 +778,7 @@ private showSchemaLoader(): void {
   async fetchRecoverableSessions(): Promise<void> {
   this.isSessionsLoading = true;
   try {
-    const response = await this.connectivity.guardedFetch(`${environment.apiUrl}/api/validation/sessions`, {
-      headers: { Authorization: `Bearer ${localStorage.getItem('supabase_token') || ''}` }
-    });
+    const response = await this.connectivity.guardedFetch(`${environment.apiUrl}/api/validation/sessions`);
 
     if (!response.ok) {
       const errorData = await response.json().catch(() => ({}));
@@ -793,8 +791,8 @@ private showSchemaLoader(): void {
 
     const data = await response.json();
     this.recoverableSessions = data.sessions || [];
-  } catch (error) {
-    console.error('Failed to fetch recoverable sessions:', error);
+  } catch {
+    console.error('Failed to fetch recoverable sessions.');
     this.recoverableSessions = [];
   } finally {
     this.isSessionsLoading = false;
@@ -1359,17 +1357,7 @@ get isFilterHelperInMappingHeader(): boolean {
   }
 
   getUserData(): void {
-  const storedUser = localStorage.getItem('supabase_user');
-  if (!storedUser) {
-    this.currentUser = null;
-    return;
-  }
-  try {
-    this.currentUser = JSON.parse(storedUser);
-  } catch (error) {
-    console.error('Failed to parse user data from local storage', error);
-    this.currentUser = null;
-  }
+    this.currentUser = this.authService.currentUser();
 }
 
 toggleProfileDropdown(event: Event): void {
@@ -2818,8 +2806,8 @@ onReviewPanelDrag(event: MouseEvent): void {
     const requests: Record<string, any> = {};
     parentObjects.forEach((name) => {
       requests[name] = this.mappingApi.getFields(this.targetCrmId, name, 'target').pipe(
-        catchError((err) => {
-          console.warn(`Parent metadata unavailable for ${name}; defaulting to Id matching.`, err);
+        catchError(() => {
+          console.warn(`Parent metadata unavailable for ${name}; defaulting to Id matching.`);
           return of({ fields: [] });
         })
       );
@@ -2837,7 +2825,7 @@ onReviewPanelDrag(event: MouseEvent): void {
         },
         error: (err) => {
         if (isAuthExpiredError(err)) { this.handleSessionExpired(getExpiredSidesFromError(err)); return; }
-          console.error('Failed to load parent object metadata for External ID matching:', err);
+          console.error('Failed to load parent object metadata for External ID matching.');
           this.isLoadingParentFields = false;
           this.toastr.warning(
             'Could not load field metadata for one or more referenced objects (e.g. Account) -- ' +
@@ -3129,7 +3117,6 @@ onReviewPanelDrag(event: MouseEvent): void {
       query: safeQuery,
       headers: this.previewHeaders,
       limit: this.previewLimit,
-      authToken: localStorage.getItem('supabase_token') || '',
       migrationTimeFilter: this.migrationTimeFilter
     };
 
@@ -3137,8 +3124,7 @@ onReviewPanelDrag(event: MouseEvent): void {
       const response = await this.connectivity.guardedFetch(`${environment.apiUrl}/api/metadata/preview-filter`, {
         method: 'POST',
         headers: {
-          'Content-Type': 'application/json',
-          Authorization: `Bearer ${localStorage.getItem('supabase_token') || ''}`
+          'Content-Type': 'application/json'
         },
         body: JSON.stringify(payload)
       });
@@ -3159,7 +3145,7 @@ onReviewPanelDrag(event: MouseEvent): void {
       const executedQuery = data.queryUsed || safeQuery || 'default query';
       this.logMessages = [...this.logMessages, `System: Source preview updated${filterSuffix} -> [${executedQuery}]`];
     } catch (error: any) {
-      console.error('Filter Error:', error);
+      console.error('Filter Error.');
       this.previewRecords = [];
 
       const errorMessage = error.message || 'Invalid Query Syntax rejected by CRM.';
@@ -3191,8 +3177,7 @@ onReviewPanelDrag(event: MouseEvent): void {
       }
 
       const response = await this.connectivity.guardedFetch(
-        `${environment.apiUrl}/api/metadata/${this.sourceCrmId}/count/${encodeURIComponent(objectName)}?${params.toString()}`,
-        { headers: { Authorization: `Bearer ${localStorage.getItem('supabase_token') || ''}` } }
+        `${environment.apiUrl}/api/metadata/${this.sourceCrmId}/count/${encodeURIComponent(objectName)}?${params.toString()}`
       );
 
       if (!response.ok) {
@@ -3207,8 +3192,8 @@ onReviewPanelDrag(event: MouseEvent): void {
       const data = await response.json();
       this.selectedSourceObjectCount = typeof data.count === 'number' ? data.count : null;
       this.selectedSourceCountApproximate = !!data.approximate;
-    } catch (error) {
-      console.error('Object Count Error:', error);
+    } catch {
+      console.error('Object Count Error.');
       this.selectedSourceObjectCount = null;
     } finally {
       this.isSourceCountLoading = false;
@@ -3565,7 +3550,7 @@ onReviewPanelDrag(event: MouseEvent): void {
       },
       error: (err) => {
         if (isAuthExpiredError(err)) { this.handleSessionExpired(getExpiredSidesFromError(err)); return; }
-        console.error('Failed to preload base entity dropdowns:', err);
+        console.error('Failed to preload base entity dropdowns.');
         this.logMessages.unshift(`Configuration Error: Could not fetch core CRM schemas.`);
         this.isLoading = false;
         this.isGlobalLoading = false;
@@ -3666,7 +3651,7 @@ onReviewPanelDrag(event: MouseEvent): void {
         },
         error: (err) => {
         if (isAuthExpiredError(err)) { this.handleSessionExpired(getExpiredSidesFromError(err)); return; }
-          console.error('Metadata payload extraction failed:', err);
+          console.error('Metadata payload extraction failed.');
           this.logMessages.unshift(`API Error: Unable to fetch live dataset metrics from ${this.sourceSystem}.`);
           this.isLoading = false;
           this.cdr.detectChanges();
@@ -3939,7 +3924,7 @@ onReviewPanelDrag(event: MouseEvent): void {
           },
           error: (error: any) => {
         if (isAuthExpiredError(error)) { this.handleSessionExpired(getExpiredSidesFromError(error)); return; }
-            console.error('[FRONTEND ERROR]: AI Chunk failed:', error);
+            console.error('[FRONTEND ERROR]: AI Chunk failed.');
             this.isAutoMapping = false;
 
             this.mappings.forEach((m) => (m._isAiProcessing = false));
@@ -4184,7 +4169,6 @@ onReviewPanelDrag(event: MouseEvent): void {
       dedupeKey: this.externalIdField,
       sfRules: sfRules,
       operationMode: this.operationMode,
-      authToken: localStorage.getItem('supabase_token') || '',
       migrationTimeFilter: this.migrationTimeFilter
     };
 
@@ -4195,7 +4179,19 @@ onReviewPanelDrag(event: MouseEvent): void {
     this.validationErrorSummary = [];
     this.terminalRevealed = false;
 
-    const ws = this.zone.runOutsideAngular(() => new WebSocket(`${environment.wsUrl}/ws/validate-stream`));
+    try {
+      await firstValueFrom(this.authService.refreshToken());
+    } catch (error: any) {
+      this.isValidating = false;
+      if (error?.status === 401) {
+        this.authService.forceLogout();
+      } else {
+        this.toastr.error('Could not refresh your session before validation.', 'Session Error');
+      }
+      return;
+    }
+
+    const ws = this.zone.runOutsideAngular(() => new WebSocket(createApiWebSocketUrl('/ws/validate-stream')));
     this.validationSocket = ws;
 
     ws.onopen = () => ws.send(JSON.stringify(payload));
@@ -4551,8 +4547,7 @@ onReviewPanelDrag(event: MouseEvent): void {
     this.openMigrationSocket({
       mode: 'resume',
       includeFailed,
-      runId: this.currentRunId,
-      authToken: localStorage.getItem('supabase_token') || ''
+      runId: this.currentRunId
     });
   }
 
@@ -4564,8 +4559,7 @@ onReviewPanelDrag(event: MouseEvent): void {
     this.openMigrationSocket({
       mode: 'retry_failed',
       onlyQueued,
-      runId: this.currentRunId,
-      authToken: localStorage.getItem('supabase_token') || ''
+      runId: this.currentRunId
     });
   }
 
@@ -5089,7 +5083,6 @@ onReviewPanelDrag(event: MouseEvent): void {
       ...init,
       headers: {
         'Content-Type': 'application/json',
-        Authorization: `Bearer ${localStorage.getItem('supabase_token') || ''}`,
         ...((init.headers as Record<string, string>) || {})
       }
     });
@@ -5424,8 +5417,7 @@ onReviewPanelDrag(event: MouseEvent): void {
     this.openMigrationSocket({
       mode: 'restart',
       runId: this.activeRun.runId,
-      acknowledgeDuplicates: created > 0,
-      authToken: localStorage.getItem('supabase_token') || ''
+      acknowledgeDuplicates: created > 0
     });
   }
 
@@ -5804,12 +5796,8 @@ onReviewPanelDrag(event: MouseEvent): void {
 
   this.toastr.info(`Generating valid audit report...`, 'Downloading');
   const url = `${environment.apiUrl}/api/audit/download/${this.currentSessionId}?type=${type}`;
-  const token = localStorage.getItem('supabase_token') || '';
 
-  this.http.get(url, {
-    responseType: 'blob',
-    headers: { Authorization: `Bearer ${token}` }
-  }).subscribe({
+  this.http.get(url, { responseType: 'blob' }).subscribe({
     next: (blob) => {
       const objectUrl = window.URL.createObjectURL(blob);
       const a = document.createElement('a');
@@ -5865,7 +5853,6 @@ onReviewPanelDrag(event: MouseEvent): void {
 
     this.isCheckingFileMigrationBudget = true;
     this.fileMigrationBudgetPreviewError = null;
-    const token = localStorage.getItem('supabase_token') || '';
 
     const body = {
       sourceObject: this.selectedSourceObject,
@@ -5880,7 +5867,7 @@ onReviewPanelDrag(event: MouseEvent): void {
     this.http.post<FileMigrationBudgetPreview>(
       `${environment.apiUrl}/api/migration/files/precheck`,
       body,
-      { headers: { Authorization: `Bearer ${token}` } }
+      {}
     ).subscribe({
       next: (result) => {
         this.fileMigrationBudgetPreview = result;
@@ -6074,9 +6061,7 @@ onReviewPanelDrag(event: MouseEvent): void {
       externalIdField: this.externalIdField,
       migrateAttachments: this.fileMigrationSupported ? this.migrateAttachments : false,
       migrateFiles: this.fileMigrationSupported && !this.isSourceSingleFileType ? this.migrateFiles : false,
-      migrationTimeFilter: this.migrationTimeFilter,
-
-      authToken: localStorage.getItem('supabase_token') || ''
+      migrationTimeFilter: this.migrationTimeFilter
     };
 
     this.openMigrationSocket({ queue: [job] });
@@ -6144,7 +6129,6 @@ onReviewPanelDrag(event: MouseEvent): void {
   private openMigrationSocket(payload: any): void {
     this.canResume = false;
     this.canRetryFailed = false;
-    void this.refreshRecoverableRuns();
     if (!payload.mode) {
       // a brand-new run: Resume / Retry must never target the previous one
       this.currentRunId = null;
@@ -6152,7 +6136,24 @@ onReviewPanelDrag(event: MouseEvent): void {
     }
     this.closeSocket(this.migrationSocket);
 
-    const ws = this.zone.runOutsideAngular(() => new WebSocket(`${environment.wsUrl}/ws/migrate`));
+    this.authService.refreshToken().subscribe({
+      next: () => this.connectMigrationSocket(payload),
+      error: (error) => {
+        this.isGlobalLoading = false;
+        this.isValidating = false;
+        this.jobStatus = 'Failed';
+        if (error?.status === 401) {
+          this.authService.forceLogout();
+        } else {
+          this.toastr.error('Could not refresh your session before migration.', 'Session Error');
+        }
+      }
+    });
+  }
+
+  private connectMigrationSocket(payload: any): void {
+    void this.refreshRecoverableRuns();
+    const ws = this.zone.runOutsideAngular(() => new WebSocket(createApiWebSocketUrl('/ws/migrate')));
     this.migrationSocket = ws;
 
     ws.onopen = () => {

@@ -4,6 +4,7 @@ import hashlib
 import urllib
 import urllib.parse
 import secrets
+import logging
 from fastapi import APIRouter, Depends, HTTPException
 from fastapi.responses import RedirectResponse
 import httpx
@@ -12,11 +13,10 @@ from app.services.crm_service import CrmService
 from app.utils.config import supabase
 from app.services.zendesk_common import normalize_subdomain
 from app.services.oauth_state_store import consume_oauth_state, create_oauth_state
+from app.utils.web_security import ANGULAR_FRONTEND_URL, FASTAPI_BACKEND_URL
 
 router = APIRouter()
-
-FASTAPI_BACKEND_URL = os.getenv("FASTAPI_BACKEND_URL", "http://localhost:8000").rstrip("/")
-ANGULAR_FRONTEND_URL = os.getenv("ANGULAR_FRONTEND_URL", "http://localhost:4200").rstrip("/")
+logger = logging.getLogger(__name__)
 
 SF_CLIENT_ID = os.getenv("SF_CLIENT_ID")
 SF_CLIENT_SECRET = os.getenv("SF_CLIENT_SECRET")
@@ -333,8 +333,7 @@ async def hubspot_callback(code: str = None, state: str = None, error: str = Non
             "code": code
         })
         if response.status_code != 200:
-            errorBody = response.text
-            print(f"HubSpot token error ({response.status_code}): {errorBody}")
+            logger.warning("HubSpot OAuth token exchange failed with status %d.", response.status_code)
             return RedirectResponse(url=f"{ANGULAR_FRONTEND_URL}/connection?status=error")
 
         token_data = response.json()
@@ -368,7 +367,7 @@ async def hubspot_callback(code: str = None, state: str = None, error: str = Non
                 raise
             supabase.table("crm_connections").insert(row).execute()
     except Exception as e:
-        print(f"Hubspot DB Insert Error: {e}")
+        logger.error("HubSpot CRM connection could not be saved (%s).", type(e).__name__)
         return RedirectResponse(url=f"{ANGULAR_FRONTEND_URL}/connection?status=error")
 
     return RedirectResponse(url=f"{ANGULAR_FRONTEND_URL}/connection?status=success&side={side}&crm=hubspot")
