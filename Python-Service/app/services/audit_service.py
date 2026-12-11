@@ -481,10 +481,12 @@ class AuditService:
     # MIGRATION REPORTS
     # ==========================================
     @staticmethod
-    def generate_and_save_reports(user_id: str, session_id: str, source_crm: str, target_crm: str, target_object: str, success_data: list, error_data: list, auth_token: str, extraction_query: str = "", time_filter: dict = None, op_mode: str = "", user_email: str = None, user_name: str = None, migration_mode: str = None, source_mode: str = None, actual_query_used: str = None, run_id: str = None, run_kind: str = "migration", retry_round: int = 0, parent_run_id: str = None, resume_count: int = 0, retry_summary: dict = None):
+    def generate_and_save_reports(user_id: str, session_id: str, source_crm: str, target_crm: str, target_object: str, success_data: list, error_data: list, auth_token: str, extraction_query: str = "", time_filter: dict = None, op_mode: str = "", user_email: str = None, user_name: str = None, migration_mode: str = None, source_mode: str = None, actual_query_used: str = None, run_id: str = None, run_kind: str = "migration", retry_round: int = 0, parent_run_id: str = None, resume_count: int = 0, retry_summary: dict = None, source_object: str = "", skipped_count: int = 0, scope_items: list = None):
         success_count = len(success_data)
         error_count = len(error_data)
         total = success_count + error_count
+        skipped_count = max(0, int(skipped_count or 0))
+        report_total = total + skipped_count
 
         urls = {"pdf": None, "success_csv": None, "error_csv": None}
         error_summary = AuditService.build_error_summary(error_data)
@@ -506,7 +508,47 @@ class AuditService:
         elif run_kind == "restart":
             file_id = f"{session_id}_restart_{(run_id or '')[-8:] or 'run'}"
 
-        effective_query = actual_query_used or AuditService._build_effective_query(source_crm, target_object, extraction_query, time_filter)
+        input_scopes = scope_items or [{
+            "source_object": source_object,
+            "target_object": target_object,
+            "operation_mode": op_mode,
+            "source_mode": source_mode,
+            "migration_mode": migration_mode_display,
+            "actual_query_used": actual_query_used,
+            "extraction_query": extraction_query,
+            "time_filter": time_filter,
+        }]
+        report_scopes = []
+        for scope in input_scopes:
+            scope_source_object = scope.get("source_object") or source_object or ""
+            scope_target_object = scope.get("target_object") or target_object
+            query = scope.get("actual_query_used") or AuditService._build_effective_query(
+                source_crm,
+                scope_source_object or scope_target_object,
+                scope.get("extraction_query") or "",
+                scope.get("time_filter"),
+            )
+            report_scopes.append({
+                "source_object": scope_source_object,
+                "target_object": scope_target_object,
+                "operation_mode": scope.get("operation_mode") or op_mode,
+                "source_mode": scope.get("source_mode") or source_mode,
+                "migration_mode": scope.get("migration_mode") or migration_mode_display,
+                "effective_query": query,
+            })
+        if error_count:
+            outcome_label = "COMPLETED WITH ERRORS" if success_count else "COMPLETED WITH FAILURES"
+            outcome_color = (255, 237, 213) if success_count else (254, 226, 226)
+            outcome_text_color = (154, 52, 18) if success_count else (153, 27, 27)
+        elif skipped_count:
+            outcome_label = "COMPLETED WITH SKIPPED RECORDS"
+            outcome_color = (254, 243, 199)
+            outcome_text_color = (133, 77, 14)
+        else:
+            outcome_label = "COMPLETED SUCCESSFULLY"
+            outcome_color = (220, 252, 231)
+            outcome_text_color = (22, 101, 52)
+        success_rate = f"{success_count / total * 100:.1f}%" if total else "N/A"
 
         # Everything is generated locally FIRST (needs no network); uploading / saving comes afterwards and can fail
         # or be retried later without losing the report.
@@ -525,20 +567,30 @@ class AuditService:
             pdf.set_auto_page_break(auto=True, margin=22)
             pdf.add_page()
 
+            # --- OUTCOME ---
+            pdf.set_fill_color(*outcome_color)
+            pdf.set_text_color(*outcome_text_color)
+            pdf.set_font("Arial", "B", 12)
+            pdf.cell(0, 10, txt=s(f"  RUN OUTCOME  |  {outcome_label}"), ln=True, fill=True)
+            pdf.set_text_color(0, 0, 0)
+            pdf.ln(3)
+
             # --- WATERMARK ---
-            pdf.set_font("Arial", "B", 40)
+            pdf.set_font("Arial", "B", 34)
             pdf.set_text_color(240, 240, 240)  # Very light gray
-            pdf.text(25, 165, s("SureShift Retry" if is_retry else "SureShift Migration"))
+            pdf.text(25, 170, s("SureShift Retry" if is_retry else "SureShift Migration"))
             pdf.set_text_color(0, 0, 0)
 
             # --- RUN DETAILS ---
-            pdf.set_fill_color(245, 245, 245) # Light grey section header
+            pdf.set_fill_color(245, 245, 245)
             pdf.set_font("Arial", "B", 12)
             pdf.cell(0, 8, txt=s(" Retry Run Details" if is_retry else " Migration Run Details"), ln=True, fill=True)
             pdf.set_font("Arial", "", 10)
-            pdf.cell(95, 7, txt=s(f"  User Name: {user_name or 'N/A'}"))
-            pdf.cell(95, 7, txt=s(f"  User Email: {user_email or 'N/A'}"), ln=True)
-            pdf.cell(95, 7, txt=s(f"  Generated At: {run_timestamp}"))
+            requested_by = user_name or user_email or "Authenticated user"
+            pdf.cell(95, 7, txt=s(f"  Requested By: {requested_by}"))
+            pdf.cell(95, 7, txt=s(f"  Generated At: {run_timestamp}"), ln=True)
+            if user_name and user_email:
+                pdf.cell(0, 7, txt=s(f"  User Email: {user_email}"), ln=True)
             pdf.cell(95, 7, txt=s(f"  Operation Mode: {op_mode}"), ln=True)
             pdf.cell(0, 7, txt=s(f"  Run Type: {run_type_label}"), ln=True)
             if run_id:
@@ -574,32 +626,70 @@ class AuditService:
             pdf.set_font("Arial", "B", 12)
             pdf.cell(0, 8, txt=s(" Migration Scope"), ln=True, fill=True)
             pdf.set_font("Arial", "", 10)
-            pdf.cell(95, 7, txt=s(f"  Source: {source_crm.capitalize()}"))
-            pdf.cell(95, 7, txt=s(f"  Target: {target_crm.capitalize()}"), ln=True)
-            pdf.cell(95, 7, txt=s(f"  Object: {target_object}"))
-            pdf.cell(95, 7, txt=s(f"  Migration Mode: {migration_mode_display}"), ln=True)
+            source_system = (source_crm or "Unknown").capitalize()
+            target_system = (target_crm or "Unknown").capitalize()
+            for index, scope in enumerate(report_scopes):
+                scope_source_object = scope["source_object"] or ("Uploaded file / sheet" if source_system.lower() == "csv" else "Not provided")
+                scope_target_object = scope["target_object"] or "Not provided"
+                prefix = f"{index + 1}. " if len(report_scopes) > 1 else ""
+                pdf.set_font("Arial", "B", 10)
+                pdf.multi_cell(
+                    0, 7,
+                    txt=s(f"  {prefix}{source_system} / {scope_source_object}  ->  {target_system} / {scope_target_object}"),
+                )
+                pdf.set_x(pdf.l_margin)
+                pdf.set_font("Arial", "", 9)
+                pdf.cell(95, 6, txt=s(f"  Operation: {scope['operation_mode']}"))
+                pdf.cell(95, 6, txt=s(f"  Mode: {scope['migration_mode']}"), ln=True)
+                if scope["source_mode"]:
+                    pdf.cell(0, 6, txt=s(f"  Source Mode: {scope['source_mode']}"), ln=True)
             pdf.ln(5)
 
             # --- EXECUTION RESULTS ---
             pdf.set_font("Arial", "B", 12)
             pdf.cell(0, 8, txt=s(" Execution Results"), ln=True, fill=True)
-            pdf.set_font("Arial", "B", 10)
-            pdf.cell(60, 7, txt=s(f"  Total Records: {total}"))
-            
-            pdf.set_text_color(39, 174, 96) # Green
-            pdf.cell(60, 7, txt=s(f"  Successful: {success_count}"))
-            
-            pdf.set_text_color(192, 57, 43) # Red
-            pdf.cell(60, 7, txt=s(f"  Failed: {error_count}"), ln=True)
-            
-            pdf.set_text_color(0, 0, 0) # Reset
-            pdf.ln(5)
+            card_gap = 3
+            card_width = (pdf.w - pdf.l_margin - pdf.r_margin - card_gap * 3) / 4
+            metric_y = pdf.get_y()
+            metrics = [
+                ("IN SCOPE", report_total, (241, 245, 249), (30, 41, 59)),
+                ("SUCCESSFUL", success_count, (220, 252, 231), (22, 101, 52)),
+                ("FAILED", error_count, (254, 226, 226), (153, 27, 27)),
+                ("SKIPPED", skipped_count, (254, 243, 199), (133, 77, 14)),
+            ]
+            for index, (label, value, fill_color, text_color) in enumerate(metrics):
+                x = pdf.l_margin + index * (card_width + card_gap)
+                pdf.set_xy(x, metric_y)
+                pdf.set_fill_color(*fill_color)
+                pdf.set_text_color(*text_color)
+                pdf.set_font("Arial", "B", 8)
+                pdf.cell(card_width, 7, txt=s(label), border=1, align="C", fill=True)
+                pdf.set_xy(x, metric_y + 7)
+                pdf.set_font("Arial", "B", 14)
+                pdf.cell(card_width, 11, txt=s(f"{value:,}"), border=1, align="C")
+            pdf.set_text_color(0, 0, 0)
+            pdf.set_xy(pdf.l_margin, metric_y + 20)
+            pdf.set_font("Arial", "", 9)
+            pdf.cell(0, 6, txt=s(f"  Success rate among attempted records: {success_rate}"), ln=True)
+            pdf.ln(3)
 
             # --- QUERY SECTION ---
             pdf.set_font("Arial", "B", 12)
-            pdf.cell(0, 8, txt=s(" Effective Query (incl. filters)"), ln=True, fill=True)
-            pdf.set_font("Courier", "", 9)
-            pdf.multi_cell(0, 6, txt=s(effective_query), border=1)
+            pdf.cell(0, 8, txt=s(" Source Query / Effective Filters"), ln=True, fill=True)
+            for index, scope in enumerate(report_scopes):
+                if len(report_scopes) > 1:
+                    pdf.set_x(pdf.l_margin)
+                    pdf.set_font("Arial", "B", 9)
+                    pdf.multi_cell(
+                        0, 5,
+                        txt=s(f"{scope['source_object'] or 'Source'} -> {scope['target_object'] or 'Target'}"),
+                    )
+                pdf.set_x(pdf.l_margin)
+                pdf.set_font("Courier", "", 9)
+                pdf.multi_cell(0, 6, txt=s(scope["effective_query"]), border=1)
+                pdf.set_x(pdf.l_margin)
+                if index < len(report_scopes) - 1:
+                    pdf.ln(2)
             pdf.ln(5)
 
             # --- ERROR SUMMARY TABLE ---
@@ -618,6 +708,18 @@ class AuditService:
                 for item in error_summary:
                     pdf.cell(140, 7, txt=s(item['category']), border=1)
                     pdf.cell(50, 7, txt=s(str(item['count'])), border=1, ln=True, align="C")
+            else:
+                pdf.set_font("Arial", "", 9)
+                pdf.multi_cell(0, 6, txt=s("No record-level migration errors were reported."))
+
+            pdf.ln(4)
+            pdf.set_font("Arial", "I", 8)
+            pdf.set_text_color(100, 116, 139)
+            pdf.multi_cell(0, 5, txt=s(
+                "This audit summary contains aggregate results only. Review the associated success and error CSV files "
+                "for record-level details."
+            ))
+            pdf.set_text_color(0, 0, 0)
 
             pdf_filename = f"{file_id}.pdf"
             pdf_path = os.path.join(workdir, pdf_filename)

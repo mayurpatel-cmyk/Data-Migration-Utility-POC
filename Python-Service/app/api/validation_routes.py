@@ -10,11 +10,14 @@ from starlette.concurrency import run_in_threadpool
 from app.services.validator_service import process_validation_batch
 from app.services.validation_session_access import validation_session_is_owned
 from app.services.file_validation_service import (
+    cancel_validation_job,
     export_results,
     get_export_filename,
     get_invalid_page,
+    get_validation_job,
     revalidate_records,
     stage_validation_upload,
+    start_validation_job,
     validate_staged_file,
 )
 from app.api.dependencies.auth import get_current_user
@@ -22,6 +25,36 @@ import glob
 from datetime import datetime
 
 router = APIRouter()
+
+
+def _staged_payload(payload) -> tuple[str, dict]:
+    if not isinstance(payload, dict):
+        raise HTTPException(status_code=400, detail="Validation request must be an object.")
+    config = payload.get("config")
+    if not isinstance(config, dict):
+        raise HTTPException(status_code=400, detail="Invalid validation configuration.")
+    return payload.get("fileId"), config
+
+
+@router.post("/api/python/validate-staged/start")
+async def start_staged_validation(request: Request, current_user=Depends(get_current_user)):
+    """Starts validation in a background worker and returns immediately; poll /status for progress."""
+    try:
+        payload = await request.json()
+    except (json.JSONDecodeError, UnicodeDecodeError):
+        raise HTTPException(status_code=400, detail="Invalid validation request.")
+    file_id, config = _staged_payload(payload)
+    return await run_in_threadpool(start_validation_job, str(current_user.id), file_id, config)
+
+
+@router.get("/api/python/validate-staged/{job_id}/status")
+async def staged_validation_status(job_id: str, current_user=Depends(get_current_user)):
+    return await run_in_threadpool(get_validation_job, str(current_user.id), job_id)
+
+
+@router.post("/api/python/validate-staged/{job_id}/cancel")
+async def staged_validation_cancel(job_id: str, current_user=Depends(get_current_user)):
+    return await run_in_threadpool(cancel_validation_job, str(current_user.id), job_id)
 
 
 @router.post("/api/python/validate-staged")
@@ -89,12 +122,15 @@ async def export_validation_results(
 ):
     if state not in ("valid", "invalid", "duplicates"):
         raise HTTPException(status_code=400, detail="Unsupported validation export state.")
-    content = export_results(str(current_user.id), validation_id, state)
+    content = await run_in_threadpool(export_results, str(current_user.id), validation_id, state)
+    filename = await run_in_threadpool(get_export_filename, str(current_user.id), validation_id, state)
     return StreamingResponse(
         content,
         media_type="text/csv; charset=utf-8",
         headers={
-            "Content-Disposition": f'attachment; filename="{get_export_filename(str(current_user.id), validation_id, state)}"'
+            "Content-Disposition": f'attachment; filename="{filename}"',
+            "Cache-Control": "no-store",
+            "X-Accel-Buffering": "no",   # nginx: stream, do not buffer the whole export
         },
     )
 # ==========================================

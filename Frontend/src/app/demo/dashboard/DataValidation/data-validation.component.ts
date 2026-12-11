@@ -25,6 +25,19 @@ interface ValidationJob {
   results?: any;
   errorMessage?: string;
   status?: 'pending' | 'validating' | 'done' | 'error';
+  progress?: ValidationProgress;
+}
+
+interface ValidationProgress {
+  phase?: string;
+  phaseLabel?: string;
+  percent?: number | null;
+  rowsProcessed?: number;
+  rowsTotal?: number | null;
+  rowsPerSecond?: number;
+  etaSeconds?: number;
+  validCount?: number;
+  invalidCount?: number;
 }
 
 @Component({
@@ -108,6 +121,8 @@ export class DataValidationComponent implements OnInit, OnDestroy {
   // Queue State
   validationQueue: ValidationJob[] = [];
   isValidating = false;
+  activeValidationJobId: string | null = null;
+  isCancellingValidation = false;
   aggregateStats = { total: 0, valid: 0, invalid: 0, duplicates: 0 };
   showingValidPreview: { [key: number]: boolean } = {};
   selectedErrorJobIndex: number = -1;
@@ -1180,14 +1195,18 @@ export class DataValidationComponent implements OnInit, OnDestroy {
         if (!this.stagedFileId) {
           throw new Error('The selected file has not finished uploading.');
         }
-        const res: any = await firstValueFrom(this.validationApi.validateStagedData({
-          fileId: this.stagedFileId,
-          config
-        }));
+        const res: any = await this.runValidationJob(job, this.stagedFileId, config);
         job.results = res;
         job.status = 'done';
 
       } catch (error: any) {
+        if (error?.name === 'ValidationCancelled') {
+          job.status = 'pending';
+          job.progress = undefined;
+          queueHasErrors = true;
+          this.toastr.info('Validation cancelled. Nothing was saved.', 'Cancelled');
+          break;
+        }
         job.status = 'error';
         queueHasErrors = true;
         job.errorMessage = this.getValidationErrorMessage(error);
@@ -1221,6 +1240,62 @@ export class DataValidationComponent implements OnInit, OnDestroy {
     }
 
     this.cdr.detectChanges();
+  }
+
+  /**
+   * Starts the server-side job and polls it. Survives short network blips (up to 8 failed polls in a row) and
+   * shows live progress. Resolves with the final result, rejects with an HTTP-shaped error or ValidationCancelled.
+   */
+  private async runValidationJob(job: ValidationJob, fileId: string, config: any): Promise<any> {
+    const started: any = await firstValueFrom(this.validationApi.startStagedValidation({ fileId, config }));
+    const jobId: string = started.jobId;
+    this.activeValidationJobId = jobId;
+    this.isCancellingValidation = false;
+    let failedPolls = 0;
+
+    try {
+      while (!this.destroyed) {
+        await new Promise(resolve => setTimeout(resolve, 800));
+        let status: any;
+        try {
+          status = await firstValueFrom(this.validationApi.getValidationJob(jobId));
+          failedPolls = 0;
+        } catch (pollError: any) {
+          if (pollError?.status === 404 || pollError?.status === 401 || ++failedPolls >= 8) throw pollError;
+          continue;
+        }
+
+        job.progress = status.progress;
+        this.cdr.detectChanges();
+
+        if (status.state === 'done') return status.result;
+        if (status.state === 'cancelled') throw { name: 'ValidationCancelled' };
+        if (status.state === 'error') throw { status: 400, error: { detail: status.error } };
+      }
+      throw { name: 'ValidationCancelled' };
+    } finally {
+      this.activeValidationJobId = null;
+      this.isCancellingValidation = false;
+    }
+  }
+
+  async cancelValidation() {
+    if (!this.activeValidationJobId || this.isCancellingValidation) return;
+    this.isCancellingValidation = true;
+    try {
+      await firstValueFrom(this.validationApi.cancelValidationJob(this.activeValidationJobId));
+    } catch {
+      this.isCancellingValidation = false;
+      this.toastr.error('Could not cancel the validation. Try again.', 'Cancel failed');
+    }
+    this.cdr.detectChanges();
+  }
+
+  formatEta(seconds?: number): string {
+    if (!seconds || seconds < 1) return '';
+    if (seconds < 60) return `${Math.round(seconds)}s left`;
+    const minutes = Math.floor(seconds / 60);
+    return `${minutes}m ${Math.round(seconds % 60)}s left`;
   }
 
   private getValidationErrorMessage(error: any): string {

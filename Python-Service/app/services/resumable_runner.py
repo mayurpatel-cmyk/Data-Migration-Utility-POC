@@ -20,6 +20,7 @@ from app.utils.web_security import redact_sensitive_text
 logger = logging.getLogger(__name__)
 
 SendLog = Callable[..., Awaitable[None]]
+SendProgress = Callable[[Dict[str, Any]], Awaitable[None]]
 
 # Row-level failures that are safe to resend (the CRM rejected the row without creating it).
 TRANSIENT_ROW_RE = re.compile(
@@ -75,11 +76,44 @@ class ResumableRunner:
     MAX_ROW_RETRY_ROUNDS = 2
     CHECKPOINT_RETRIES = 5
 
-    def __init__(self, store: RunStore, client: Any, send_log: SendLog, should_stop: Callable[[], bool]):
+    def __init__(
+        self,
+        store: RunStore,
+        client: Any,
+        send_log: SendLog,
+        should_stop: Callable[[], bool],
+        send_progress: Optional[SendProgress] = None,
+    ):
         self.store = store
         self.client = client
         self.send_log = send_log
         self.should_stop = should_stop
+        self.send_progress = send_progress
+
+    async def _emit_progress(
+        self,
+        spec: "PassSpec",
+        total: int,
+        batch_number: int,
+        batch_records: int,
+        counts: Optional[Dict[str, int]] = None,
+    ) -> None:
+        if self.send_progress is None:
+            return
+        current = counts if counts is not None else self._pass_counts(spec)
+        await self.send_progress({
+            "jobIndex": spec.job_idx,
+            "targetObject": spec.target_object,
+            "passNumber": spec.pass_no,
+            "passName": spec.pass_name,
+            "batchNumber": batch_number,
+            "batchRecords": batch_records,
+            "processed": current["done"],
+            "total": total,
+            "successful": current["success"],
+            "failed": current["error"],
+            "skipped": current["skipped"],
+        })
 
     # ------------------------------------------------------------------ durability helpers
     def _check_disk(self) -> None:
@@ -174,6 +208,8 @@ class ResumableRunner:
             blocking = store.unresolved_source_keys(spec.parent_job_idx)
 
         total = len(seed_rows)
+        batch_number = 0
+        await self._emit_progress(spec, total, batch_number, 0)
         while True:
             if self.should_stop():
                 raise RunInterrupted()
@@ -182,6 +218,8 @@ class ResumableRunner:
             rows = store.next_pending(spec.job_idx, spec.pass_no, spec.segment_size)
             if not rows:
                 break
+            batch_number += 1
+            batch_records = len(rows)
 
             if blocking:
                 keys = store.source_keys(spec.job_idx, spec.pass_no, rows)
@@ -193,6 +231,7 @@ class ResumableRunner:
                     ], clear_bulk=False)
                     rows = [i for i in rows if i not in set(blocked)]
                     if not rows:
+                        await self._emit_progress(spec, total, batch_number, batch_records)
                         continue
 
             missing = [i for i in rows if i not in by_idx]
@@ -202,6 +241,7 @@ class ResumableRunner:
                 ], clear_bulk=False)
                 rows = [i for i in rows if i in by_idx]
                 if not rows:
+                    await self._emit_progress(spec, total, batch_number, batch_records)
                     continue
 
             store.mark_in_flight(spec.job_idx, spec.pass_no, rows)
@@ -222,6 +262,7 @@ class ResumableRunner:
                     f"[{spec.target_object}] {spec.pass_name}: {counts['done']:,}/{total:,} processed "
                     f"({counts['success']:,} ok, {counts['error']:,} failed, {counts['skipped']:,} skipped)."
                 )
+            await self._emit_progress(spec, total, batch_number, batch_records, counts)
 
     # ------------------------------------------------------------------ reconcile after a crash
     async def _reconcile(self, spec: PassSpec, by_idx: Dict[int, Dict[str, Any]]) -> None:

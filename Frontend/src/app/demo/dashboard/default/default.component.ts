@@ -47,6 +47,18 @@ interface JobQueueItem {
   sourceFileId?: string;
 }
 
+interface MigrationProgress {
+  targetObject: string;
+  passName: string;
+  batchNumber: number;
+  batchRecords: number;
+  processed: number;
+  total: number;
+  successful: number;
+  failed: number;
+  skipped: number;
+}
+
 @Component({
   selector: 'app-default',
   standalone: true,
@@ -124,6 +136,12 @@ export class DefaultComponent implements OnInit, OnDestroy {
 
   activeJobStatus: string = '';
   completedJobsCount: number = 0;
+  migrationProgress: MigrationProgress | null = null;
+
+  get migrationProgressPercent(): number {
+    if (!this.migrationProgress?.total) return 0;
+    return Math.min(100, Math.round((this.migrationProgress.processed / this.migrationProgress.total) * 100));
+  }
 
   targetCrmId: string = 'salesforce';
   sourceCrmId: string = 'csv';
@@ -1803,6 +1821,7 @@ export class DefaultComponent implements OnInit, OnDestroy {
       if (result.isConfirmed) {
         this.isMigrating = true;
         this.completedJobsCount = 0;
+        this.migrationProgress = null;
         this.activeJobStatus = `Initializing live connection to server...`;
         this.cdr.detectChanges();
 
@@ -1842,10 +1861,22 @@ export class DefaultComponent implements OnInit, OnDestroy {
             ws.onmessage = (event) => {
               const data = JSON.parse(event.data);
 
-              this.activeJobStatus = data.log;
+              if (typeof data.log === 'string') this.activeJobStatus = data.log;
               if (data.runId) this.serverResultRunId = data.runId;
 
-              if (data.log.includes('Completed:')) {
+              if (
+                data.progress &&
+                typeof data.progress.processed === 'number' &&
+                typeof data.progress.total === 'number'
+              ) {
+                this.migrationProgress = data.progress;
+                const progress = this.migrationProgress;
+                this.activeJobStatus = progress.batchNumber > 0
+                  ? `${progress.targetObject} · ${progress.passName}: batch ${progress.batchNumber} complete`
+                  : `${progress.targetObject} · ${progress.passName}: preparing records...`;
+              }
+
+              if (data.jobCompleted && typeof data.jobCompleted.jobIndex === 'number') {
                 this.completedJobsCount++;
               }
 
@@ -2115,6 +2146,7 @@ export class DefaultComponent implements OnInit, OnDestroy {
 
     this.activeJobStatus = '';
     this.completedJobsCount = 0;
+    this.migrationProgress = null;
 
     this.isAutoMapping = false;
     this.autoMapProgress = { current: 0, total: 0 };

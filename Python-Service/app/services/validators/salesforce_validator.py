@@ -4,6 +4,7 @@ import numbers
 import pycountry
 from collections import defaultdict
 from app.utils.constants import is_valid_email
+from app.utils.fast_records import df_to_records
 
 class SalesforceValidator:
     def __init__(self):
@@ -122,8 +123,8 @@ class SalesforceValidator:
             sf_type = field_rules.get('type', mapping.get('type', 'string'))
 
             if sf_type in ('string', 'textarea'):
-                # numeric source (e.g. Zendesk id) -> text target: normalize before empty/duplicate/length checks
-                df[csv_col] = df[csv_col].map(self._whole_number_to_text)
+                if pd.api.types.infer_dtype(df[csv_col], skipna=True) != 'string':
+                    df[csv_col] = df[csv_col].map(self._whole_number_to_text)
 
             str_col = df[csv_col].astype(str).str.strip().str.lower()
             is_empty = df[csv_col].isna() | (str_col == '') | (str_col == '<na>') | (str_col == 'nat')
@@ -341,7 +342,7 @@ class SalesforceValidator:
 
         invalid_records_output = []
         if not invalid_df.empty:
-            invalid_row_dicts = invalid_df.drop(columns=['_errors']).to_dict(orient="records")
+            invalid_row_dicts = df_to_records(invalid_df.drop(columns=['_errors']))
             invalid_errors = invalid_df['_errors'].tolist()
             invalid_indices = invalid_df.index.tolist()
 
@@ -354,7 +355,7 @@ class SalesforceValidator:
 
         return {
             "stats": {"total": initial_count, "valid": len(valid_df), "invalid": len(invalid_df), "duplicates": duplicates_removed},
-            "validRecords": valid_df.to_dict(orient="records"),
+            "validRecords": df_to_records(valid_df),
             "invalidRecords": invalid_records_output
         }
 

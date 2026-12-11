@@ -23,6 +23,20 @@ export class ValidationApiService {
     return this.http.post<any>(`${this.baseUrl}/validate-staged`, payload).pipe(timeout(2 * 60 * 60 * 1000));
   }
 
+  /** Starts validation as a background job on the server; returns immediately with { jobId, validationId }. */
+  startStagedValidation(payload: { fileId: string; config: any }): Observable<any> {
+    return this.http.post<any>(`${this.baseUrl}/validate-staged/start`, payload).pipe(timeout(60000));
+  }
+
+  /** { state: queued|running|done|error|cancelled, progress: {...}, result?, error? } */
+  getValidationJob(jobId: string): Observable<any> {
+    return this.http.get<any>(`${this.baseUrl}/validate-staged/${encodeURIComponent(jobId)}/status`).pipe(timeout(15000));
+  }
+
+  cancelValidationJob(jobId: string): Observable<any> {
+    return this.http.post<any>(`${this.baseUrl}/validate-staged/${encodeURIComponent(jobId)}/cancel`, {}).pipe(timeout(15000));
+  }
+
   getInvalidRecords(validationId: string, offset: number, limit: number): Observable<any> {
     const params = { offset, limit };
     return this.http.get<any>(`${this.baseUrl}/validation/${encodeURIComponent(validationId)}/invalid-records`, { params })

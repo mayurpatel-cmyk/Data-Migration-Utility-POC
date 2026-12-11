@@ -763,6 +763,9 @@ async def websocket_migration(ws: WebSocket):
         async def send_log(msg: str, status: str = "Running"):
             await websocket.send_json({"log": msg, "status": status})
 
+        async def send_progress(progress: dict):
+            await websocket.send_json({"progress": progress})
+
         def should_stop() -> bool:
             return websocket.gone or store.get_kv("cancel") == "1"
 
@@ -834,7 +837,7 @@ async def websocket_migration(ws: WebSocket):
                     )
 
         async with RetryingClient(httpx.AsyncClient(timeout=120.0)) as client:
-            runner = ResumableRunner(store, client, send_log, should_stop)
+            runner = ResumableRunner(store, client, send_log, should_stop, send_progress)
 
             for job_index, job in enumerate(execution_queue):
                 target_object = job.get("targetObject")
@@ -848,7 +851,12 @@ async def websocket_migration(ws: WebSocket):
                 migrate_attachments = job.get("migrateAttachments", False)
                 migrate_files = job.get("migrateFiles", False)
 
-                if not mappings or store.is_job_done(job_index):
+                if not mappings:
+                    continue
+                if store.is_job_done(job_index):
+                    await websocket.send_json({
+                        "jobCompleted": {"jobIndex": job_index, "targetObject": target_object}
+                    })
                     continue
                 if should_stop():
                     raise RunInterrupted()
@@ -1234,6 +1242,9 @@ async def websocket_migration(ws: WebSocket):
                     store.mark_files_done(job_index)
 
                 store.mark_job_done(job_index)
+                await websocket.send_json({
+                    "jobCompleted": {"jobIndex": job_index, "targetObject": target_object}
+                })
 
             # ---------------- final report: latest state of every row, across resumes ----------------
             await websocket.send_json({"log": "QUEUE COMPLETE! Building final payload...", "status": "Processing"})
@@ -1252,6 +1263,19 @@ async def websocket_migration(ws: WebSocket):
                     "stillFailing": len(formatted_errors),
                 }
             _kind = store.run_kind_info()
+            report_scopes = []
+            for index, report_job in enumerate(execution_queue):
+                report_meta = store.get_job_meta(index)
+                report_scopes.append({
+                    "source_object": report_job.get("sourceObject") or report_job.get("sheetName") or "",
+                    "target_object": report_job.get("targetObject") or "",
+                    "operation_mode": report_job.get("operationMode") or "insert",
+                    "source_mode": report_meta.get("sourceMode"),
+                    "migration_mode": "CSV / Excel Upload" if source_crm == "csv" else "Direct API Sync",
+                    "actual_query_used": report_meta.get("actualQueryUsed"),
+                    "extraction_query": (report_job.get("extractionQuery") or "").strip(),
+                    "time_filter": report_job.get("migrationTimeFilter"),
+                })
             try:
                 await websocket.send_json({"log": "Generating Audit Reports (PDF & CSV)...", "status": "Finalizing"})
                 report_urls = await _run_blocking_with_heartbeat(
@@ -1267,11 +1291,13 @@ async def websocket_migration(ws: WebSocket):
                     auth_token=auth_token,
                     success_data=safe_success_data,
                     error_data=formatted_errors,
+                    skipped_count=len(formatted_skipped),
                     extraction_query=(last_job.get("extractionQuery") or "").strip(),
                     time_filter=last_job.get("migrationTimeFilter"),
                     user_email=user_email,
                     user_name=user_name,
                     source_mode=last_meta.get("sourceMode", "Direct API Sync"),
+                    source_object=last_job.get("sourceObject") or last_job.get("sheetName") or "",
                     actual_query_used=last_meta.get("actualQueryUsed"),
                     run_id=store.run_id,
                     run_kind=_kind["runKind"],
@@ -1279,6 +1305,7 @@ async def websocket_migration(ws: WebSocket):
                     parent_run_id=store._run_row()["parent_run_id"],
                     resume_count=_kind["resumeCount"],
                     retry_summary=retry_summary,
+                    scope_items=report_scopes,
                 )
             except Exception:
                 logger.exception("Failed to generate/persist migration reports for run %s", store.run_id)

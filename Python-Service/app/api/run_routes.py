@@ -13,6 +13,7 @@ from app.api.dependencies.auth import get_current_user
 from app.services.run_access import RunAccess
 from app.services.store import BASE_RUNS_DIR, RunForbidden, RunNotFound, RunStore
 from app.utils.csv_safety import spreadsheet_safe_cell, spreadsheet_safe_header
+from app.utils.thread_affine_stream import stream_in_one_thread
 
 logger = logging.getLogger(__name__)
 router = APIRouter()
@@ -87,9 +88,10 @@ def export_run_results(run_id: str, state: str, current_user=Depends(get_current
     if state not in ("success", "error"):
         raise HTTPException(status_code=400, detail="state must be 'success' or 'error'.")
 
-    store = _open_run(current_user.id, run_id)
+    _open_run(current_user.id, run_id).close()   # 404 / access check up front, in the request thread
 
     def generate_csv():
+        store = _open_run(current_user.id, run_id)
         try:
             columns = {}
             for result, record, _, _ in store.iter_result_records(state):
@@ -125,9 +127,9 @@ def export_run_results(run_id: str, state: str, current_user=Depends(get_current
 
     filename = f"{run_id}_{state}.csv"
     return StreamingResponse(
-        generate_csv(),
+        stream_in_one_thread(generate_csv),
         media_type="text/csv; charset=utf-8",
-        headers={"Content-Disposition": f'attachment; filename="{filename}"'},
+        headers={"Content-Disposition": f'attachment; filename="{filename}"', "Cache-Control": "no-store", "X-Accel-Buffering": "no"},
     )
 
 

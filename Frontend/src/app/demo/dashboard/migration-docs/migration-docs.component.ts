@@ -173,7 +173,7 @@ const WORKFLOW_STEPS: readonly WorkflowStep[] = [
     title: 'Review reports and finish cutover',
     summary: 'Reconcile counts and report files, resolve failures, then cut users over only when results are acceptable.',
     actions: [
-      'Review Migration History, the PDF summary, and success/error CSV reports.',
+      'Review Migration History, the audit PDF (run identity, source-to-target scope, outcome, and success/failure/skip counts), and success/error CSV reports.',
       'Confirm source, success, failure, skipped, and duplicate counts make sense for the selected scope.',
       'Use Analytics to compare pathways, objects, trends, validation rates, and common errors.',
       'If reports were queued while Supabase was unavailable, retry pending report synchronization from Migration History.'

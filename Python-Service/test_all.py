@@ -335,6 +335,27 @@ async def test_runner_durability():
     await runner(st).run_pass(spec)
     check("replaying the pass sends nothing again", mig.calls == 0)
 
+    section("3e. Structured per-batch progress")
+    st = new_store()
+    progress_updates = []
+
+    async def capture_progress(update):
+        progress_updates.append(update)
+
+    await ResumableRunner(st, None, send_log, lambda: False, capture_progress).run_pass(make_spec(n=3))
+    batches = [update for update in progress_updates if update["batchNumber"] > 0]
+    check("progress is emitted after both durable segments", len(batches) == 2)
+    check(
+        "first segment reports record totals and outcomes",
+        len(batches) >= 2 and batches[0]["processed"] == 2 and batches[0]["total"] == 3
+        and batches[0]["successful"] == 2 and batches[0]["failed"] == 0 and batches[0]["skipped"] == 0,
+    )
+    check(
+        "last segment reports the completed pass",
+        len(batches) >= 2 and batches[-1]["batchNumber"] == 2
+        and batches[-1]["processed"] == 3 and batches[-1]["total"] == 3,
+    )
+
 
 # =====================================================================================================================
 # 4. REVERTS (records auto-created by UPDATE mode)

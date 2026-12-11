@@ -1,6 +1,7 @@
 import pandas as pd
 import numpy as np
 import json
+from app.utils.fast_records import df_to_records
 
 class BaseValidator:
     def validate(self, records: list, mappings: list, dedupe_key: str, target_rules: dict, date_format: str = "") -> dict:
@@ -43,7 +44,7 @@ class BaseValidator:
         
         invalid_records_output = []
         if not invalid_df.empty:
-            invalid_dicts = invalid_df.drop(columns=['_errors']).to_dict(orient="records")
+            invalid_dicts = df_to_records(invalid_df.drop(columns=['_errors']))
             errors_list = invalid_df['_errors'].tolist()
             invalid_indices = invalid_df.index.tolist()
             for i, rec in enumerate(invalid_dicts):
@@ -55,6 +56,6 @@ class BaseValidator:
 
         return {
             "stats": {"total": initial_count, "valid": len(valid_df), "invalid": len(invalid_df), "duplicates": duplicates_removed},
-            "validRecords": valid_df.to_dict(orient="records"),
+            "validRecords": df_to_records(valid_df),
             "invalidRecords": invalid_records_output
         }

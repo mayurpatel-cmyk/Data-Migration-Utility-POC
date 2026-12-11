@@ -25,6 +25,18 @@ import {
   isSocketAuthExpired
 } from 'src/app/services/crm-session.util';
 declare const monaco: any;
+interface MigrationProgress {
+  targetObject: string;
+  passName: string;
+  batchNumber: number;
+  batchRecords: number;
+  processed: number;
+  total: number;
+  successful: number;
+  failed: number;
+  skipped: number;
+}
+
 interface FieldMeta {
   name: string;
   label: string;
@@ -370,6 +382,13 @@ isProfileDropdownOpen = false;
   // Execution Variables
   jobStatus = 'Idle';
   logMessages: string[] = [];
+  migrationProgress: MigrationProgress | null = null;
+
+  get migrationProgressPercent(): number {
+    if (!this.migrationProgress?.total) return 0;
+    return Math.min(100, Math.round((this.migrationProgress.processed / this.migrationProgress.total) * 100));
+  }
+
   customQuery: string = '';
   scopeSuggestions: { field: string; parent: string; count: number; query: string }[] = [];
   private migratedParents: Record<string, number> = {};
@@ -6129,6 +6148,7 @@ onReviewPanelDrag(event: MouseEvent): void {
   private openMigrationSocket(payload: any): void {
     this.canResume = false;
     this.canRetryFailed = false;
+    this.migrationProgress = null;
     if (!payload.mode) {
       // a brand-new run: Resume / Retry must never target the previous one
       this.currentRunId = null;
@@ -6206,6 +6226,19 @@ onReviewPanelDrag(event: MouseEvent): void {
 
         if (data.log) {
           this.appendLogs([String(data.log)]);
+        }
+
+        if (
+          data.progress &&
+          typeof data.progress.processed === 'number' &&
+          typeof data.progress.total === 'number'
+        ) {
+          this.migrationProgress = data.progress;
+          const progress = this.migrationProgress;
+          this.globalLoadingText = `Migrating ${progress.targetObject}...`;
+          this.globalLoadingSubText = progress.batchNumber > 0
+            ? `${progress.passName}: batch ${progress.batchNumber} complete · ${progress.processed.toLocaleString()} of ${progress.total.toLocaleString()} records processed`
+            : `${progress.passName}: preparing ${progress.total.toLocaleString()} records`;
         }
 
         if (data.errorCode === 'ORG_MISMATCH') {

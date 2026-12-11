@@ -74,6 +74,13 @@ def cleanup_stale_staging_databases(
                     continue
                 with os.scandir(user_folder.path) as entries:
                     for entry in entries:
+                        if entry.is_file() and (entry.name.endswith(".progress.json") or entry.name.endswith(".cancel")):
+                            try:
+                                if entry.stat().st_mtime < cutoff:
+                                    os.remove(entry.path)
+                            except OSError:
+                                pass
+                            continue
                         if not entry.is_file() or not entry.name.endswith(".db"):
                             continue
                         scanned += 1

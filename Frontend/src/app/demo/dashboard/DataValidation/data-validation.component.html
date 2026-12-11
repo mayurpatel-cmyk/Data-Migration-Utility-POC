@@ -793,7 +793,31 @@
                 <td class="small">{{ job.mappings.length }} mapped</td>
                 <td>
                   @if (job.status === 'pending') { <span class="badge bg-secondary">Pending</span> }
-                  @if (job.status === 'validating') { <span class="badge bg-info text-dark"><span class="spinner-border spinner-border-sm me-1" style="width: 10px; height: 10px;"></span> Running...</span> }
+                  @if (job.status === 'validating') {
+                  <div style="min-width: 260px;">
+                    <div class="d-flex justify-content-between small mb-1">
+                      <span class="fw-semibold">{{ job.progress?.phaseLabel || 'Starting...' }}</span>
+                      <span class="font-monospace">{{ job.progress?.percent != null ? job.progress?.percent + '%' : '' }}</span>
+                    </div>
+                    <div class="progress" style="height: 8px;">
+                      <div class="progress-bar progress-bar-striped progress-bar-animated bg-info" role="progressbar"
+                        [style.width.%]="job.progress?.percent ?? 100"></div>
+                    </div>
+                    @if (job.progress?.rowsProcessed) {
+                    <div class="small text-muted mt-1 font-monospace">
+                      {{ job.progress?.rowsProcessed | number }}{{ job.progress?.rowsTotal ? ' / ' + (job.progress?.rowsTotal | number) : '' }} rows
+                      @if (job.progress?.rowsPerSecond) { · {{ job.progress?.rowsPerSecond | number }}/s }
+                      @if (formatEta(job.progress?.etaSeconds)) { · {{ formatEta(job.progress?.etaSeconds) }} }
+                    </div>
+                    }
+                    @if (job.progress?.validCount != null) {
+                    <div class="small mt-1">
+                      <span class="text-success">{{ job.progress?.validCount | number }} valid</span> ·
+                      <span class="text-danger">{{ job.progress?.invalidCount | number }} need attention</span>
+                    </div>
+                    }
+                  </div>
+                  }
                   @if (job.status === 'done') { <span class="badge bg-success"><i class="feather icon-check"></i> Done</span> }
                   @if (job.status === 'error') {
                   <span class="badge bg-danger"><i class="feather icon-x"></i> Failed</span>
@@ -835,6 +859,11 @@
             <i class="feather icon-zap"></i> Run Validation
             }
           </button>
+          @if (isValidating && activeValidationJobId) {
+          <button class="btn btn-outline-secondary mt-2" (click)="cancelValidation()" [disabled]="isCancellingValidation">
+            {{ isCancellingValidation ? 'Cancelling...' : 'Cancel validation' }}
+          </button>
+          }
         </div>
       </div>
       }
