@@ -29,8 +29,8 @@ const PALETTE = ['#0d6efd', '#198754', '#fd7e14', '#6f42c1', '#20c997', '#dc3545
   standalone: true,
   imports: [CommonModule, HistoryFilterBarComponent],
   providers: [DatePipe, TitleCasePipe],
-  templateUrl: './migration-dashboard.component.html',
-  styleUrls: ['./migration-dashboard.component.scss']
+  templateUrl: './Migration-dashboard.component.html',
+  styleUrls: ['./Migration-dashboard.component.scss']
 })
 export class MigrationDashboardComponent implements OnInit, OnDestroy {
   private readonly migrationApi = inject(MigrationApiService);
