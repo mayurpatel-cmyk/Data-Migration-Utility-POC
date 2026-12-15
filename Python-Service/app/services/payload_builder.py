@@ -1,13 +1,10 @@
 import math
 import logging
+import re
 
 logger = logging.getLogger(__name__)
 
-# Types whose values legitimately arrive as "123.0" (float-ified by pandas/Excel) and must be "123".
-# Plain text/picklist columns are NOT in this set: "3.0" in a version field must stay "3.0".
 _DOT_ZERO_TYPES = {"phone", "reference", "number", "integer", "double", "currency", "percent", "float"}
-# Only pandas/NumPy artifacts count as "no value". Real words such as "Nan", "Null" or "None" (they are
-# surnames and product names) are kept. A job can add its own list with options["nullStrings"].
 _DEFAULT_NULL_STRINGS = ("", "nan", "NaN", "NaT", "<NA>")
 _TRUE_VALUES = {"true", "1", "1.0", "yes", "y", "t", "on"}
 _FALSE_VALUES = {"false", "0", "0.0", "no", "n", "f", "off"}
@@ -187,13 +184,30 @@ class PayloadBuilderService:
                     zd_obj_lower = (target_object or "").strip().lower()
                     zd_is_standard = zd_obj_lower in zd_standard_objects or f"{zd_obj_lower}s" in zd_standard_objects
 
+                    # multi-selects arrive as "a;b;c" (or a tag string): Zendesk needs a JSON array
+                    if mapping.get("type") in ("multipicklist", "multiselect") and isinstance(csv_val, str):
+                        csv_val = [p.strip() for p in csv_val.split(";") if p.strip()]
+
+                    zd_is_custom_field = (
+                        (target_field.startswith("custom_field_") and target_field[len("custom_field_"):].isdigit())
+                        or target_field.startswith(("user_field_", "organization_field_"))
+                        or (not zd_is_standard and target_field not in ("name", "external_id", "id"))
+                    )
+                    if zd_is_custom_field and mapping.get("type") in ("picklist", "multipicklist", "multiselect"):
+                        def _zd_option_value(v):
+                            return re.sub(r"\s+", "_", str(v).strip().lower())
+                        if isinstance(csv_val, list):
+                            csv_val = [_zd_option_value(v) for v in csv_val if str(v).strip()]
+                        elif csv_val is not None and str(csv_val).strip():
+                            csv_val = _zd_option_value(csv_val)
+
                     if target_ext_id_field and target_field == target_ext_id_field:
                         target_record["external_id"] = csv_val
-                    elif target_field.startswith("custom_field_"):
+                    elif target_field.startswith("custom_field_") and target_field[len("custom_field_"):].isdigit():
                         if "custom_fields" not in target_record:
                             target_record["custom_fields"] = []
-                        
-                        cf_id = int(target_field.replace("custom_field_", ""))
+
+                        cf_id = int(target_field[len("custom_field_"):])
                         target_record["custom_fields"].append({"id": cf_id, "value": csv_val})
                     elif not zd_is_standard and target_field not in ("name", "external_id", "id"):
                         if "custom_object_fields" not in target_record:
@@ -201,11 +215,24 @@ class PayloadBuilderService:
                         target_record["custom_object_fields"][target_field] = csv_val
                     else:
                         target_record[target_field] = csv_val
-                        
+
+                    _rel_key = mapping.get("relationalExtIdField")
+                    if mapping.get("type") == "reference" and _rel_key and str(_rel_key).lower() != "id":
+                        _parent = mapping.get("parentObjectName") or next(iter(mapping.get("referenceTo") or []), None)
+                        if _parent:
+                            target_record.setdefault("__relext__", {})[target_field] = {"object": _parent, "key": _rel_key}
+
                     if is_patch_mode and mapping.get("type") == "reference": has_patch_data = True
 
                 elif target_crm == "hubspot":
-                    if mapping.get("type") == "reference":
+                    if str(target_field).startswith("__assoc__"):
+                        target_record[target_field] = csv_val
+                        _rel_key = mapping.get("relationalExtIdField")
+                        if _rel_key and str(_rel_key).lower() not in ("id", "hs_object_id"):
+                            _parent = (mapping.get("parentObjectName") or next(iter(mapping.get("referenceTo") or []), None)
+                                       or str(target_field)[len("__assoc__"):])
+                            target_record.setdefault("__relext__", {})[target_field] = {"object": _parent, "key": _rel_key}
+                    elif mapping.get("type") == "reference":
                         pass 
                     else:
                         target_record[target_field] = csv_val

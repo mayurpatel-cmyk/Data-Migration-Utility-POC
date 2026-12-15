@@ -1,6 +1,6 @@
 # SureShift — Architecture
 
-**Stack:** Angular frontend (chat-style guided migration UI) + FastAPI backend + Supabase (auth, connection storage, report storage) + local Ollama embedding model (AI field mapping).
+**Stack:** Angular 21 frontend + FastAPI backend + Supabase (auth, connection storage, history, report storage) + local Ollama embedding model (AI field mapping). Backend-local SQLite stores resumable runs, validation staging, cross-run ID mappings, and pending report uploads.
 
 This document describes *how the system is built* — layering, contracts, data flow, and concurrency model. For feature inventory, CRM limitations, and the operational runbook, see `SureShift_Migration_Documentation.md`.
 
@@ -21,8 +21,10 @@ This document describes *how the system is built* — layering, contracts, data 
 │ FastAPI Routes                                                     │
 │  metadata_routes.py    — object/field discovery, AI auto-map       │
 │  validation_routes.py  — file upload, chunked validate (REST)      │
-│  migration_routes.py   — /ws/migrate, /ws/validate-stream, audit   │
-│  migration_history.py  — past-session listing                     │
+│  migration_routes.py   — migration/validation WebSockets, audit    │
+│  run_routes.py         — run recovery and failed-row editing        │
+│  file_migration_routes.py — file estimates, precheck, file runs     │
+│  migration_history.py  — history, validation history, analytics     │
 └──────┬──────────────────┬───────────────────┬──────────────────────┘
        │                  │                   │
 ┌──────▼──────┐   ┌───────▼────────┐   ┌──────▼───────────────┐
@@ -48,8 +50,9 @@ This document describes *how the system is built* — layering, contracts, data 
 │ External CRMs: Salesforce · Zoho · Zendesk · HubSpot          │
 └─────────────────────────────────────────────────────────────┘
 
-Supabase: crm_connections (OAuth creds), migration_history, Storage (PDF/CSV reports)
-Ollama (local): mxbai-embed-large — ai_services.py cosine-similarity field matching
+Supabase: crm_connections (OAuth creds), migration_history, validation_history, Storage (PDF/CSV reports)
+Ollama (local): mxbai-embed-large — ai_services.py semantic field mapping
+Local SQLite: resumable run checkpoints, per-session validation records, per-user ID maps
 ```
 
 ---
@@ -70,7 +73,7 @@ async def upload(client, payload, op_mode, pass_name, options, send_log) -> tupl
 
 - `extract()` pulls source records via the CRM's own query language (SOQL, COQL, Zendesk Search, HubSpot `filterGroups`) and flattens nested/list values to strings so the validator and payload builder can treat every record as a flat dict.
 - `upload()` receives an already-built `payload` (see §2.3), chunks it per the target CRM's bulk-write limits, and — for `update`/`upsert` — resolves existing records before deciding create vs. update. This resolution step is CRM-specific and is the single biggest source of correctness bugs in the system (see §6.2).
-- Every migrator implements the same **Update-mode auto-revert** invariant: if `update` mode causes the CRM to auto-create a record (no match found), that record is deleted/archived after the fact (`_delete_records` / `_archive_records`), so `update` never silently degrades into `insert`.
+- Update behavior is CRM-specific. Salesforce and Zoho implement `update` through upsert plus deletion of unmatched creates; HubSpot and Zendesk use update-specific API paths. Confirm matching and failure behavior in the target migrator rather than assuming one shared wire operation.
 
 CSV-sourced jobs skip `extract()` entirely — `migration_routes.py` reads `job["sourceRecords"]` directly instead of calling a migrator.
 
@@ -96,7 +99,7 @@ Two historical mapping key conventions coexist throughout the validators and pay
 2. Sanitizes it — NaN → `None`, string-null tokens (`"nan"`/`"null"`/`"none"`/`"nat"`/`"<na>"`/`"undefined"`/`""`) → `None`, strips trailing `.0` on numeric-looking strings.
 3. Coerces to the exact JSON type the target field expects (string/number/boolean/date), with CRM-specific quirks (Zoho wants strict int vs. float; Salesforce/Zoho dates as `YYYY-MM-DD` / ISO datetime).
 4. Applies self-reference / cross-reference filtering (`skipSelfReferencing`, `onlySelfReferencing`, `excludeReferencesTo`, `onlyReferencesTo`) — this is what makes the two/three-pass dependency-safe migration in §4 possible.
-5. Shapes the field into the target CRM's relationship format — Salesforce `{ "Account__r": {"External_Id__c": val} }`, Zoho `{ "field": {"extId": val} }`, Zendesk `custom_object_fields`/`custom_fields` split, HubSpot (references intentionally dropped — see §5).
+5. Shapes the field into the target CRM's relationship format — Salesforce external-ID relationship payloads, Zoho external-ID lookups, Zendesk custom-object/custom-field payloads, and HubSpot association pseudo-fields (`__assoc__<object>`).
 
 `_dedupe_target_fields()` and `dedupe_by_unique_key()` are defensive backstops: the first collapses two mapping rows that both target the same field (last-one-wins, matching how the per-record loop would behave anyway) so silent data loss at least gets logged; the second collapses duplicate key *values* within one batch before it reaches a bulk upsert endpoint, since Salesforce/HubSpot/Zoho/Zendesk bulk APIs don't guarantee deterministic behavior when two rows in the same call share a key.
 
@@ -112,12 +115,13 @@ API-mapping_component.ts
   → POST /api/metadata/preview-filter                    (crm_query_service.py)
   → POST /api/metadata/ai-auto-map                        (ai_services.py, local embeddings)
   → user reviews/adjusts mapping, sets relationalExtIdField per lookup field
-  → WS /ws/migrate  { queue: [ {sourceObject, targetObject, mappings: enhancedMappings, ...} ] }
+  → WS /ws/migrate  { mode:"start", queue:[...], authToken }
       enhancedMappings carries: sourceField, targetField, type, referenceTo,
       relationshipName, relationalExtIdField, parentObjectName
-  → migration_routes.py: sort_jobs_by_dependency() → per job:
+  → migration_routes.py: sort_jobs_by_dependency() → persistent RunStore → per job:
        source_migrator.extract() → PayloadBuilderService.build_payload() → target_migrator.upload()
-  → audit_service.py generates PDF + CSVs, migration_history row inserted
+  → ResumableRunner checkpoints each segment → audit_service.py generates PDF + CSVs
+      → Supabase history row (or local pending-report spool while offline)
 ```
 
 ### 3.2 CSV → CRM
@@ -158,7 +162,7 @@ The CSV path re-derives `type`/`referenceTo`/`relationshipName` from live target
 - **Self-reference** (e.g. `Account.ParentId → Account`) → two passes per job: Pass 1 inserts with `skipSelfReferencing=True` (self-ref field omitted), Pass 2 re-upserts the same records with `onlySelfReferencing=True` to backfill the self-referencing field now that every row has an ID.
 - **Circular cross-object reference** (A references B, B references A) → the DFS detects the back-edge, marks it `deferReferencesTo`, and appends a synthetic `isPass3Patch` job that runs *after* every other job, upserting only the deferred reference field via `onlyReferencesTo`.
 
-This entire mechanism is inert unless `referenceTo` survives on every mapping that reaches `migration_routes.py` — it is populated correctly for the API-mapping path (metadata is attached at mapping-build time) but was, until recently, silently empty for CSV-sourced jobs (see §6.1).
+This mechanism depends on `referenceTo` surviving on every mapping that reaches `migration_routes.py`. The CSV pipeline now preserves mapping metadata as described in §6.1. `IdMappingService` also persists source-ID → target-ID pairs so a later object/run can resolve references to parents already migrated with SureShift.
 
 ---
 
@@ -166,12 +170,12 @@ This entire mechanism is inert unless `referenceTo` survives on every mapping th
 
 | CRM | Chunk size | Concurrency | Update/Upsert existing-record match |
 |---|---|---|---|
-| Salesforce | `batchSize` (default 5000), Bulk API async job | `asyncio.Semaphore(6)` batch submission, polled to completion | Native Bulk API `upsert` operation with `externalIdFieldName` — server-side matching |
-| Zoho | 100/call | Sequential per-chunk (no semaphore) | Native `/upsert` endpoint with `duplicate_check_fields` — server-side matching |
-| HubSpot | 100/call | `asyncio.Semaphore(10)` | Native `batch/upsert` with `idProperty` — server-side matching |
-| Zendesk | 100/call | 5 chunks concurrently via `asyncio.gather`, batched in groups of 5 | **Client-resolved** for `organizations`/`tickets` (no native bulk-upsert-by-external-id endpoint) — the migrator searches for existing records itself, then manually splits the chunk into `update_many`/`create_many` calls. Users and standard bulk-write objects with a native `create_or_update_many` bypass this. |
+| Salesforce | Job-configurable batch size; bulk and REST paths | Bounded by migrator implementation; bulk jobs are polled | Bulk upsert with configured external-ID field |
+| Zoho | 100 records/call | CRM-specific rate handling | Native upsert with `duplicate_check_fields` |
+| HubSpot | 100 records/call | Bounded request concurrency and retry handling | Native batch upsert with `idProperty` |
+| Zendesk | Up to 100 records/call | Object-specific batching and retry handling | Native create-or-update where available; client-side match/split for selected objects |
 
-Zendesk is the odd one out architecturally: every other migrator delegates existing-record resolution to the target CRM's own upsert endpoint, which is atomic and strongly consistent by construction. Zendesk's manual-split path is where client-side matching bugs live — see §6.2.
+Request limits and matching behavior vary by CRM and object; verify the selected migrator path before assuming atomicity or throughput.
 
 ---
 
@@ -194,8 +198,8 @@ Fixed by switching organizations to `GET /api/v2/organizations/show_many.json?ex
 ### 6.3 Remaining known gaps (not yet addressed)
 
 - **`crm_metadata_service.py` never populates `relationshipName`** for any CRM (always `None`/absent). `payload_builder.py` falls back to deriving it from field-name convention (`Id` suffix stripped, `__c` → `__r`), which is Salesforce-specific and silently wrong for non-conventionally-named relationship fields on Salesforce, and a no-op for Zoho (which doesn't need `relationshipName` — it wraps by field name directly).
-- **`crm_metadata_service.py` hardcodes `referenceTo: None` for every Zendesk field.** Combined with §4, this means Zendesk targets never get dependency-ordered multi-object migration or self-reference two-pass handling, even after the §6.1 fix — there's simply no reference metadata to propagate. A Zendesk-side fix would need to source `referenceTo` from Zendesk's lookup-field relationship target, which the current extraction code doesn't request.
-- **HubSpot associations are not migrated.** `payload_builder.py`'s HubSpot branch explicitly `pass`es on `type == "reference"` fields — cross-object relationships into HubSpot need a separate Associations API call per record, unimplemented.
+- **Migrated-parent query expansion is source-limited.** `{{MIGRATED:<Object>}}` currently expands for Salesforce SOQL and supported Zendesk search objects only; it is not a general parent-scope query feature for Zoho or HubSpot.
+- **HubSpot associations are implemented through `__assoc__<object>` pseudo-fields** for the standard associations exposed by `hubspot_associations.py`. They use the Associations API rather than object properties; do not assume custom association types are included in the standard pseudo-field list.
 - **Two mapping key conventions (`csvField`/`sfField` vs. `sourceField`/`targetField`) are read defensively everywhere** rather than normalized once at ingestion. Functionally safe today because every consumer checks both, but it's an easy trap for new code that only checks one.
 
 ---
@@ -206,14 +210,14 @@ Every outbound CRM call follows the same shape: try the stored `access_token`; o
 
 ---
 
-## 8. Extending the System (adding a 5th CRM)
+## 8. Extending the System (adding another CRM)
 
-Touches exactly these files:
+The required integration points depend on which capabilities the new CRM should support. At minimum, add:
 
 | File | What to add |
 |---|---|
 | `crm_service.py::refresh_crm_token` | New `elif crm == "newcrm":` branch |
-| `crm_metadata_service.py` | `fetch_<newcrm>_objects` / `fetch_<newcrm>_fields` — **populate `referenceTo`/`relationshipName` here**, don't repeat the Zendesk gap (§6.3) |
+| `crm_metadata_service.py` | `fetch_<newcrm>_objects` / `fetch_<newcrm>_fields` — populate `referenceTo`/relationship metadata where the CRM exposes it |
 | `crm_query_service.py` | `execute_<newcrm>_query` |
 | `payload_builder.py` | New `elif target_crm == "newcrm":` formatting branch |
 | `migrators/<newcrm>_migrator.py` | New class implementing the `extract()`/`upload()` contract (§2.1) — prefer the target CRM's native upsert-by-external-id endpoint over client-side search-based matching (§6.2) |
@@ -221,3 +225,38 @@ Touches exactly these files:
 | `migration_routes.py::MIGRATORS` | Register the new migrator instance |
 | `metadata_routes.py::restricted_targets` | Add the new CRM's system-field names so AI auto-map doesn't offer them |
 | Angular connection component | New "Connect" card + OAuth redirect handling |
+| `file_adapters/` + `registry.py` | Add an adapter if linked file/attachment migration is supported |
+| `crm_picklist_sync_service.py` | Add a provider if target picklist synchronization is supported |
+| `time_filter_service.py` | Add a date-range builder if CRM query time filters are supported |
+| `org_identity.py` / `run_access.py` | Add stable tenant identity handling if resumable runs should support org validation and same-org recovery |
+
+---
+
+## 9. Persistent runs, recovery, file migration, and reporting
+
+### 9.1 Run checkpoints (`store.py`, `resumable_runner.py`)
+
+Each migration run has a per-user SQLite database beneath `SureShift_staging_databases/runs` by default (override with `SURESHIFT_RUNS_DIR`). `RunStore` records the run configuration and metadata, frozen source rows, reference values needed to re-link child rows, per-job/pass/row states, result IDs/errors, edits, and file checkpoints. Each segment's outcome is persisted before the next segment proceeds. `SURESHIFT_MIN_FREE_MB` sets the disk-space guard threshold (default 200 MB).
+
+`/ws/migrate` accepts four lifecycle modes:
+
+- **`start`** creates a run and returns its `runId`.
+- **`resume`** continues unsettled work from the same run DB and frozen source data; it does not re-extract frozen jobs.
+- **`retry_failed`** creates a child run from a completed run and retries failed rows (or only rows already queued from the recovery panel).
+- **`restart`** starts from the saved configuration and supersedes the parent after confirmation; it may create duplicates.
+
+The REST run API supports listing owned/recoverable runs, summaries, failure groups, queued rows, row edits, requeue/discard, mass field updates, and cancellation. Access to a colleague's run is limited to users currently connected to the same CRM org pair. Org identity is checked again before resume/retry/restart; a different org connection is rejected. A disconnected browser does not erase the server-side checkpoint.
+
+### 9.2 File/attachment adapter pipeline
+
+`CrossCrmFileMigrator` uses registered source/target adapters for Salesforce, Zoho, Zendesk, and HubSpot. `FileMigrationEstimator` checks API budgets independently on both CRM sides and calculates a safe reduced record scope when the full transfer exceeds the configured safety threshold. The run store records copied file IDs, so resume skips completed files. Bulk ZIP is available only Salesforce-to-Salesforce; other pairs use REST. Constraints are adapter-specific (for example Zendesk files attach to tickets only, and the target CRM imposes its own file size and OAuth-scope requirements).
+
+The separate REST API can estimate a supplied parent-ID batch, precheck files for a source query/time filter, and run a full/limited/cancelled file transfer. File/attachment failures are reported separately from record results and are eligible for retry.
+
+### 9.3 Parent scoping, picklists, and reporting
+
+- **Parent scope:** `ParentScopeService` expands `{{MIGRATED:<Object>}}` query tokens by reading the persistent `IdMappingService` source-ID → target-ID map. It enables child queries after a parent was migrated in an earlier run through SureShift, when the same CRM org pair is in use.
+- **Picklists:** Salesforce-to-Salesforce values use `PicklistSyncService`; other CRM combinations and CSV imports use `MultiCrmPicklistSyncService`. `/api/metadata/picklist-analyze` previews CSV values missing in the target without writing. Salesforce target values are also checked before record submission.
+- **Time filters:** `time_filter_service.py` translates inclusive date ranges for Salesforce, Zoho, Zendesk, and HubSpot; range boundaries account for the user's UTC offset where the CRM API expects absolute instants. Relative-date filtering is not supported.
+- **History and analytics:** migration and validation history are fetched in pages and can be filtered by CRM, object, and date. The analytics service aggregates totals, object/pathway breakdowns, trends, validation rates, and top errors. Audit reports use Supabase Storage; pending report uploads are spooled locally and can be synced later.
+- **Maintenance:** validation staging files are swept hourly after seven days. The local run database and ID-map directories should be kept on persistent storage; do not assume they are automatically age-pruned.

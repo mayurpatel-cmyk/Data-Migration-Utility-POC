@@ -34,7 +34,7 @@ class ZendeskValidator:
             valid_mask &= ~is_duplicate
 
         for mapping in mappings:
-            csv_col = mapping.get('csvField')
+            csv_col = mapping.get('csvField') or mapping.get('sourceField')
             target_field = mapping.get('sfField', mapping.get('targetField')) # Handle both UI keys safely
             
             if not target_field or csv_col not in df.columns or mapping.get('skipValidation'):
@@ -61,19 +61,19 @@ class ZendeskValidator:
                     df.loc[invalid_duplicates, '_errors'] += f"[{csv_col}: Duplicate value found. This Zendesk field must be Unique.] "
                     valid_mask &= ~invalid_duplicates
 
-            if target_field == 'status':
+            if target_field == 'status' and field_rules.get('context', 'ticket') == 'ticket':
                 is_invalid_status = ~str_col.isin(self.ZD_TICKET_STATUSES) & ~is_empty
                 if is_invalid_status.any():
                     df.loc[is_invalid_status, '_errors'] += f"[{csv_col}: Invalid status. Allowed: {', '.join(self.ZD_TICKET_STATUSES)}.] "
                     valid_mask &= ~is_invalid_status
                     
-            elif target_field == 'priority':
+            elif target_field == 'priority' and field_rules.get('context', 'ticket') == 'ticket':
                 is_invalid_prio = ~str_col.isin(self.ZD_TICKET_PRIORITIES) & ~is_empty
                 if is_invalid_prio.any():
                     df.loc[is_invalid_prio, '_errors'] += f"[{csv_col}: Invalid priority. Allowed: {', '.join(self.ZD_TICKET_PRIORITIES)}.] "
                     valid_mask &= ~is_invalid_prio
 
-            elif target_field == 'type' and 'ticket' in field_rules.get('context', 'ticket'):
+            elif target_field == 'type' and field_rules.get('context', 'ticket') == 'ticket':
                 is_invalid_type = ~str_col.isin(self.ZD_TICKET_TYPES) & ~is_empty
                 if is_invalid_type.any():
                     df.loc[is_invalid_type, '_errors'] += f"[{csv_col}: Invalid ticket type. Allowed: {', '.join(self.ZD_TICKET_TYPES)}.] "
@@ -107,20 +107,25 @@ class ZendeskValidator:
                 valid_values = field_rules.get('picklistValues', mapping.get('picklistValues', []))
 
                 if valid_values and not mapping.get('syncPicklistValues'):
-                    is_invalid_dropdown = ~str_col.isin(valid_values) & ~is_empty
+                    is_invalid_dropdown = ~str_col.isin([str(v).lower() for v in valid_values]) & ~is_empty
                     if is_invalid_dropdown.any():
                         df.loc[is_invalid_dropdown, '_errors'] += f"[{csv_col}: Invalid Dropdown value. Must match a Zendesk field Tag.] "
                         valid_mask &= ~is_invalid_dropdown
+                    # send the exact option tag Zendesk expects, not the user's casing
+                    canonical = {str(v).strip().lower(): v for v in valid_values}
+                    mapped = str_col.map(canonical)
+                    df[csv_col] = df[csv_col].where(is_empty | mapped.isna(), mapped)
 
             elif zd_type in ['multiselect', 'multipicklist']:
                 df.loc[~is_empty, csv_col] = df.loc[~is_empty, csv_col].astype(str).str.replace(r'[,|]', ';', regex=True)
                 valid_values = field_rules.get('picklistValues', mapping.get('picklistValues', []))
                 
                 if valid_values and not mapping.get('syncPicklistValues'):
+                    valid_lower = {str(v).lower() for v in valid_values}
                     def is_valid_multiselect(val):
                         if pd.isna(val) or str(val).strip() == '': return True
                         items = [i.strip().lower() for i in str(val).split(';')]
-                        return all(item in valid_values for item in items if item)
+                        return all(item in valid_lower for item in items if item)
 
                     is_invalid_multi = ~df[csv_col].apply(is_valid_multiselect) & ~is_empty
                     if is_invalid_multi.any():
@@ -129,7 +134,7 @@ class ZendeskValidator:
                 
                 df.loc[~is_empty, csv_col] = df.loc[~is_empty, csv_col].astype(str).str.replace(r'\s*;\s*', ';', regex=True)
 
-            elif zd_type in ['integer', 'decimal', 'numeric']:
+            elif zd_type in ['integer', 'decimal', 'numeric', 'number', 'double', 'float']:
                 cleaned_nums = df[csv_col].astype(str).str.replace(r'[^\d\.-]', '', regex=True)
                 numeric_col = pd.to_numeric(cleaned_nums, errors='coerce')
                 is_invalid = numeric_col.isna() & ~is_empty
@@ -157,7 +162,7 @@ class ZendeskValidator:
                 df[csv_col] = df[csv_col].astype(object)
                 df.loc[is_true, csv_col] = True
                 df.loc[is_false, csv_col] = False
-                df.loc[is_empty, csv_col] = False 
+                df.loc[is_empty, csv_col] = None   # an empty cell must not overwrite an existing value with False
 
                 df.loc[~valid_bools, '_errors'] += f"[{csv_col}: Must be TRUE/FALSE/Yes/No.] "
                 valid_mask &= valid_bools

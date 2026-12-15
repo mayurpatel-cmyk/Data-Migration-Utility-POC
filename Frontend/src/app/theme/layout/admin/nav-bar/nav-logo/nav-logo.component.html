@@ -1,19 +1,18 @@
 <div class="m-header">
-  <a (click)="returnToHome()" class="b-brand">
+  <button type="button" (click)="returnToHome()" class="b-brand" aria-label="SureShift, go to connections">
     <!-- ========   change your logo hear   ============ -->
-    <img src="assets/images/gemini-svg.svg" alt="darkMode-logo" class="logo" />
-  </a>
+    <img src="assets/images/gemini-svg.svg" alt="SureShift" class="logo" />
+  </button>
   <!-- ======= Menu collapse Icon ===== -->
   <div class="pc-h-item">
-    <a
-      href="javascript:"
+    <button
+      type="button"
       class="pc-head-link head-link-secondary m-0 mobile-menu"
       [ngClass]="{ on: navCollapsed }"
-      id="sidebar-hide mobile-collapse"
+      aria-label="Toggle navigation menu"
       (click)="navCollapse()"
-      title="Click to Menu Collapse"
     >
       <i class="ti ti-menu-2"></i>
-    </a>
+    </button>
   </div>
 </div>

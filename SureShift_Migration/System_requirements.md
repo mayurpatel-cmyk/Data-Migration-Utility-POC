@@ -1,12 +1,8 @@
 # Migration Tool — System & Storage Requirements
 
-Scope: Salesforce/Zoho/Zendesk/HubSpot record migration + Salesforce↔Salesforce
-attachment/file migration (`salesforce_migrator.py`, `salesforce_file_migrator.py`,
-`migration_routes.py`, `file_migration_routes.py`).
+Scope: Salesforce/Zoho/Zendesk/HubSpot record migration and file/attachment migration through the four registered CRM adapters (`migration_routes.py`, `file_migration_routes.py`, `file_adapters/`, `cross_crm_file_migrator.py`).
 
-These numbers are derived from the actual code paths, not generic guidance —
-each section cites the mechanism that drives the requirement, and flags where
-the current architecture is the limiting factor rather than the hardware.
+Runtime versions and state paths below are taken from the repository. Hardware figures are deliberately presented as initial planning values only; no representative production load test is included in this repository.
 
 ---
 
@@ -18,12 +14,13 @@ the current architecture is the limiting factor rather than the hardware.
 | RAM      | 4 GB    | 8 GB        |
 | Disk (app + logs) | 10 GB | 20 GB SSD |
 | Disk (scratch/staging) | see §3 | see §3 |
-| Python   | 3.10+   | 3.11        |
+| Python   | 3.11 (matches the backend Docker image) | 3.11 |
+| Node.js  | 20 (matches the frontend Docker image) | 20 |
 | Network  | outbound HTTPS to Salesforce/Zoho/Zendesk/HubSpot APIs | same, plus stable long-lived connections (no aggressive idle-kill) |
 
-This tier is fine for **low-volume runs**: a few thousand records, files under
-~25MB (the base64/inline path), one migration at a time. Past that, the
-resource driver shifts to the mechanisms in §2–§5 below, not raw hardware.
+These are starting points, not load-test guarantees. Capacity depends on record width, file sizes, CRM rate limits, and concurrent runs. SureShift checkpoints records to SQLite and processes writes in segments, but source extraction and payload construction still retain substantial per-object data in memory.
+
+AI Auto-Map uses Ollama for embedding-based suggestions; the `mxbai-embed-large` model must be available to the backend. Ollama can run on a separate host, and its CPU/RAM/GPU needs are model/runtime-specific and are not included in the baseline above. LLM reranking is optional.
 
 ---
 
@@ -40,97 +37,38 @@ while url:
 ```
 
 `extract()` accumulates **every record for the object being migrated** into
-one Python list before validation or upload starts. `migration_routes.py`'s
-validate-stream handler holds this full `raw_records` list for the duration
-of the run.
+one Python list before validation or upload starts. The run store freezes
+these rows to SQLite for resume, but the active request still holds source
+records and built payloads in memory during that job.
 
 - **RAM driver:** flat size of one object's full record set (not the whole
   migration — jobs run per-object, sequenced by `sort_jobs_by_dependency`).
-- **Rule of thumb:** budget **2.5–3× the raw JSON size** of your largest
-  single object's record set, to cover the extracted list, the
-  validated/deduped copy, and the payload-builder's transformed copy
-  co-existing briefly.
-- **Concurrency multiplier:** `salesforce_migrator.py::upload()` uses
-  `asyncio.gather()` with **no concurrency cap** on batch chunks (unlike file
-  migration's `Semaphore(6)`), so every chunk's payload sits in memory
-  simultaneously during upload.
+- **Sizing:** there is no benchmarked bytes-per-record figure in the codebase. Measure peak RSS with representative records and add headroom for the largest object's extracted rows, payload list, validation/transformation copies, and runtime overhead.
+- **Write concurrency:** `ResumableRunner` sends bounded segments and checkpoints them before moving on; it does not eagerly submit every CRM write chunk at once. Segment size is derived from the job batch size and target CRM limit.
 
-| Object record count | Avg record size | Estimated peak RAM (extraction + upload) |
-|---|---|---|
-| 100,000 | 1 KB | ~0.5–1 GB |
-| 1,000,000 | 1 KB | ~3–5 GB |
-| 5,000,000 | 1 KB | ~15–25 GB *(not recommended without the fix in §6.1)* |
+Do not use the historical fixed RAM estimates for capacity planning without a workload-specific load test. These requirements vary with record shape, selected fields, and CRM payload expansion.
 
-These are **per object**, not cumulative across a full migration — but if
-your migration includes one object at this scale, size the box for it.
-
-### 2.2 File migration — bounded by design (after the multipart change)
+### 2.2 File migration
 
 ```python
-semaphore = asyncio.Semaphore(concurrency)   # default 6, in migrate_files_for_batch
+semaphore = asyncio.Semaphore(concurrency)   # CRM adapter-specific, commonly 4–6
 ```
 
-- **Small files (≤ `MAX_INLINE_BYTES`, 25MB):** read fully into memory and
-  base64-encoded (`upload_attachment`/`upload_file`, unchanged). Peak:
-  `concurrency × avg_file_size × 1.33` (base64 overhead).
-- **Large files (> 25MB, up to `MAX_MULTIPART_BYTES`, 2GB):** streamed in
-  1MB chunks on both download (`download_body_to_disk_streamed`) and upload
-  (`upload_*_multipart`) — RAM cost per file is ~1MB regardless of file size.
-  **This is the fix that makes big-file RAM usage flat, not the box size.**
-
-| Scenario (concurrency = 6, default) | Peak RAM |
-|---|---|
-| 6 concurrent 10MB files (small-file path) | ~80 MB |
-| 6 concurrent 500MB files (multipart path) | ~6 MB (chunked) |
-| Mixed batch (small + large together) | dominated by the small-file batch's `concurrency × size × 1.33`, large files stay flat |
-
-**Takeaway:** file migration RAM is already scale-safe post-multipart-fix.
-Record migration RAM is **not** — it's the dominant sizing factor for
-"millions of records," see §6.1.
+- Download concurrency and per-file size limits are adapter-specific. Salesforce streams files above its 25 MiB inline threshold and has a 2 GiB multipart ceiling; Zoho, Zendesk, and HubSpot have different per-file target limits.
+- Small file paths may buffer file contents; large-file streaming reduces RAM but uses local scratch disk. Size scratch capacity for the total staged file volume in a transfer, not only the number of files currently in flight.
+- Check the relevant adapter for its exact API limits and streaming path before sizing a production environment.
 
 ---
 
 ## 3. Disk (scratch/staging space)
 
-### 3.1 File staging — `tempfile.mkdtemp()` per batch call
+### 3.1 File staging — temporary per-transfer directory
 
-```python
-staging_dir = tempfile.mkdtemp(prefix=f"sf_file_migration_{user_id}_")
-try:
-    ...  # all downloads for this batch land here
-finally:
-    shutil.rmtree(staging_dir, ignore_errors=True)   # deleted only at end of the WHOLE batch
-```
+The cross-CRM file migrator creates a temporary staging directory for a transfer and removes it when the operation settles. Files can remain staged until the larger transfer finishes, so scratch-disk use is driven by the total bytes downloaded in that transfer, not only the number of concurrent requests.
 
-Every file downloaded during one `migrate_files_for_batch()` call — small or
-multi-GB — stays on disk until **every** file in that call has finished
-uploading (success or fail), not deleted per-file. See the follow-up item in
-§6.2 if this matters for your deployment.
+**Sizing:** estimate the sum of source file sizes for the largest expected transfer, multiply by concurrent transfers, and add headroom. There is no single cross-CRM maximum file size: Salesforce supports streaming/multipart up to its 2 GiB ceiling, while Zoho, Zendesk, and HubSpot have smaller adapter-specific upload limits. Verify the system temp directory is disk-backed and has sufficient free space.
 
-- **Peak scratch disk per concurrent batch:** `concurrency (default 6) × largest file size in flight`.
-  With the new 2GB multipart ceiling: **up to ~12GB** per concurrently-running batch.
-- **Cumulative for the batch:** sum of every file's size downloaded during
-  that call (not just in-flight ones), since nothing is deleted until the end.
-  For a batch containing 500 files averaging 50MB, that's ~25GB sitting on
-  disk simultaneously by the time the last file uploads.
-- **Multiple simultaneous migrations** (different users/sessions) each get
-  their own `mkdtemp()` directory — scratch disk requirement is additive
-  across concurrently-running migrations.
-
-| Batch composition | Peak scratch disk |
-|---|---|
-| 1,000 files, avg 5MB | ~5 GB |
-| 200 files, avg 200MB | ~40 GB |
-| 50 files, avg 1.8GB (near multipart ceiling) | ~90 GB |
-
-**Recommendation:** provision scratch disk = *(largest realistic single
-batch's total file volume)* with headroom for 2–3 concurrent migrations if
-multiple users run jobs at once. Use a dedicated volume, not the root disk —
-`tempfile.mkdtemp()` defaults to `$TMPDIR`/`/tmp`, which on some container
-base images is a small `tmpfs` (RAM-backed!) — **verify `/tmp` is disk-backed,
-not RAM-backed**, or file staging silently eats into RAM instead of disk.
-
-### 3.2 Record-validation staging — SQLite per session
+### 3.2 Validation staging — SQLite per session
 
 ```python
 db_path = get_db_path(session_id)   # SureShift_staging_databases/<crm>/<object>/<session_id>.db
@@ -139,21 +77,20 @@ conn = sqlite3.connect(db_path)
 
 - One `.db` file per validation session, holding every extracted record
   (valid + invalid) as JSON text in a SQLite table.
-- **Not cleaned up automatically** except via the explicit
-  `/api/admin/staging/cleanup` endpoint (`cleanup_stale_staging_databases`,
-  default max age from `DEFAULT_MAX_AGE_HOURS`) — this needs to run on a
-  schedule (cron/scheduled task) or these accumulate indefinitely.
-- **Sizing:** roughly 1.2–1.5× the flat JSON size of the object's record set
-  (SQLite row + JSON text + index overhead). For 1M records at ~1KB each,
-  budget ~1.5GB per session, and that session's `.db` persists until cleanup
-  runs.
+- **Cleaned automatically:** the backend lifespan task sweeps hourly and removes validation staging DB files older than seven days by default. `POST /api/admin/staging/cleanup` can trigger cleanup with a custom age.
+- **Sizing:** database size is driven by serialized row data and indexes. The historical 1.2–1.5× multiplier is only an unverified planning estimate; measure with representative records before setting production quotas.
 - **Concurrency:** SQLite handles one writer at a time per file — concurrent
   *different* sessions are fine (separate `.db` files), but don't point
   multiple workers at the same session's `.db`.
 
-**Recommendation:** schedule `/api/admin/staging/cleanup` to run at least
-daily, and size disk for `(sessions per day) × (avg object size) × 1.5`
-between cleanup runs.
+**Recommendation:** size for all sessions created during the seven-day retention window, plus database overhead and headroom. Keep the staging volume persistent while a validation session may be used for revalidation or download.
+
+### 3.3 Migration runs, ID maps, and report spool
+
+- **Run databases:** `SureShift_staging_databases/runs/{user_id}/{run_id}.db` by default (or `SURESHIFT_RUNS_DIR`). They hold frozen source data, results, errors, edits, and file checkpoints. No automatic age-based run cleanup is configured; define a retention policy that preserves unfinished/recoverable runs.
+- **ID maps:** `SureShift_id_maps/` stores source-to-target relationships needed by later migration runs. These files have no automatic cleanup and can grow over time.
+- **Pending reports:** `pending_reports/` (or `REPORT_SPOOL_DIR`) can hold audit files while Supabase is unavailable; History sync removes them after successful upload.
+- Put all required state directories on persistent, access-controlled storage. Back up according to recovery requirements and monitor free disk space.
 
 ---
 
@@ -171,61 +108,28 @@ CPU is rarely the constraint. The measurable CPU costs:
 - **JSON parse/serialize** at record-migration volume (validation, payload
   building) — the main CPU line item at "millions of records" scale.
 
-**Recommendation:** 4 vCPU is sufficient up to several million records; CPU
-will not be your scaling wall before RAM/disk/architecture are.
+**Recommendation:** start with the baseline tier and profile representative runs. The repository has no benchmark establishing a safe record-count-per-vCPU ratio.
 
 ---
 
 ## 5. Network
 
-- **Outbound only** — HTTPS to each CRM's API domain(s). No inbound
-  requirements beyond your own app's ingress (WebSocket for
-  `/ws/validate-stream`, REST for the rest).
-- **Connection pool:** `httpx.AsyncClient` is instantiated per-request
-  (`file_migration_routes.py`, `migration_routes.py`) with **no explicit
-  `httpx.Limits`** — defaults to httpx's built-in caps (100 max connections,
-  20 keepalive). Combined with the uncapped `asyncio.gather()` in
-  `salesforce_migrator.py::upload()` (§2.1, §6.1), a large record migration
-  can attempt far more concurrent outbound connections than the default pool
-  allows, causing queuing/latency rather than an outright failure — but it's
-  a symptom of the same missing-semaphore issue.
-- **Reverse proxy / load balancer timeout:** the entire migration executes
-  inside one HTTP/WebSocket request-response lifecycle. Whatever sits in
-  front (nginx, ALB, API gateway, Cloud Run, etc.) **must have an idle/request
-  timeout longer than your longest expected migration run**, or the client
-  gets disconnected mid-run with no server-side awareness that anything went
-  wrong. Common defaults that will bite you: nginx 60s, ALB idle 60s, Cloud
-  Run request timeout (configurable, but capped).
-- **Salesforce daily API limits:** already handled in-code —
-  `ApiLimitNearExhaustionError` halts and checkpoints before the hard daily
-  ceiling (`api_usage_safety_threshold`, default 0.90). No extra
-  infrastructure needed for this specifically; just be aware a large
-  migration may legitimately span multiple 24h windows and resume.
+- **Outbound CRM/Supabase/Ollama connectivity** — HTTPS to CRM and Supabase APIs, plus access to the configured Ollama endpoint. Inbound app access includes REST and WebSocket upgrades for `/ws/migrate` and `/ws/validate-stream`.
+- **Connection pool:** the backend creates async HTTP clients for migration and file operations. Record migration is segmented by `ResumableRunner`; file transfer concurrency is bounded by the adapter. Network/proxy limits still need testing at the expected workload.
+- **Reverse proxy / load balancer:** migration progress streams over a WebSocket. Configure proxy upgrades, keepalive, and timeout settings for the expected run length. A dropped connection stops the active run at a segment boundary; saved progress can be resumed if the SQLite run directory persists.
+- **File API budgets:** the file estimator checks source and target budgets; some providers cannot expose their daily quota, in which case the estimate marks that side unverified. Rate limits/quota exhaustion pause file work with a resumable checkpoint. Do not assume the same precheck protects every ordinary record-write API.
 
 ---
 
 ## 6. Architectural limits hardware alone won't fix
 
-These are the two items that determine whether "millions of records/files"
-is even achievable, independent of instance size:
+These operational constraints affect scale regardless of instance size:
 
-### 6.1 No background job/worker model
-The whole migration runs inside a single live WebSocket connection in one
-process. If that process restarts (deploy, OOM-kill, autoscaling event), the
-in-flight record migration is lost — there's no resume primitive for records
-the way `FileMigrationCheckpoint` provides for files. At scale, this needs to
-move to a background worker (Celery/RQ/arq + a queue, or a DB-backed job
-table + polling worker), decoupled from the request/WebSocket lifecycle.
+### 6.1 WebSocket execution and deployment topology
+Migration execution is initiated and driven by a live WebSocket request; there is no separate worker queue. Unlike the older design, run state is checkpointed to SQLite and can be resumed after a connection/process interruption **when that state remains available**. Deployments with multiple backend replicas need a shared, durable run directory and compatible SQLite locking; a replica-local ephemeral filesystem breaks run discovery and recovery. A background worker/queue could further decouple long jobs from WebSocket lifetime, but is not required for the implemented resume path.
 
-### 6.2 Two missing concurrency/cleanup bounds
-- `salesforce_migrator.py::upload()`'s `asyncio.gather()` has no semaphore —
-  this is both the RAM driver in §2.1 and the network-pool pressure in §5.
-- File staging cleanup happens at end-of-batch, not per-file — this is the
-  disk driver in §3.1.
-
-Both are scoped, mechanical fixes (add a `Semaphore`; delete each staged file
-right after its own upload settles) — flag if you want these implemented
-next; they're the highest-leverage changes before any queue/worker rework.
+### 6.2 Checkpoint and scratch-disk sizing
+Run checkpoints must be writable and have free space for each segment result; by default the runner refuses to send another segment when its disk-space check reports less than 200 MB free (`SURESHIFT_MIN_FREE_MB` overrides this), and the run can be resumed after space is freed. If the filesystem free-space query itself fails, this guard cannot enforce the threshold, so monitor the run volume independently. File migration stages downloads on local disk and can consume substantial scratch space until the transfer finishes. Provision and monitor both the run volume and system temp volume; do not assume file staging is bounded by concurrency alone.
 
 ---
 
@@ -233,6 +137,6 @@ next; they're the highest-leverage changes before any queue/worker rework.
 
 | Scale | RAM | Scratch disk | Notes |
 |---|---|---|---|
-| ≤100K records, files ≤25MB | 4–8 GB | 5–10 GB | Baseline tier handles this as-is |
-| ≤1M records, mixed file sizes to 2GB | 8–16 GB | 20–50 GB | Multipart fix already covers large files; record-side RAM is the driver |
-| 1M–5M+ records, and/or many concurrent migrations | 16–32 GB+ | 50–100 GB+ | Not recommended without §6.1/§6.2 fixes — hardware will paper over it briefly, then you hit the same wall at a higher record count |
+| Small pilot | 4–8 GB | Workload-dependent | Validate real record widths and file volume; persist all backend state |
+| Medium/large objects | Load-test before sizing | Sum of validation, run, ID-map, and staged-file data | Increase memory based on peak RSS; monitor run/temp disks and CRM quotas |
+| Multiple backend replicas | Workload-dependent | Shared durable state required | Local per-replica run files are insufficient for cross-replica resume/recovery |

@@ -36,6 +36,16 @@ interface FieldMeta {
   idLookup?: boolean;
   createable?: boolean;
   updateable?: boolean;
+  picklistValues?: any[];
+  hubspotType?: string;
+  custom?: boolean; // false for a CRM's standard / system fields
+}
+
+interface FilterCondition {
+  field: string;
+  operator: string;
+  value: string;
+  value2: string; // second value, only used by the "between" operator
 }
 
 interface FieldAccessViolation {
@@ -101,6 +111,29 @@ interface FileMigrationBudgetPreview {
   targetBudgetVerified?: boolean;
 }
 
+interface ValidationErrorInfo {
+  title: string;
+  detail: string;
+}
+
+interface ErrorSummaryItem {
+  message: string;
+  count: number;
+}
+
+interface ValidationFrameBuffer {
+  dirty: boolean;
+  terminal: boolean;
+  logs: string[];
+  status?: string;
+  stats?: { total: number; valid: number; invalid: number; duplicates: number };
+  sessionId?: string;
+  invalidRecords?: any[];
+  errorSummary?: ErrorSummaryItem[];
+  fieldAccessErrors?: any[];
+  error?: ValidationErrorInfo;
+}
+
 @Component({
   selector: 'app-api-mapping',
   standalone: true,
@@ -131,13 +164,60 @@ export class ApiMappingComponent implements OnInit, OnDestroy {
   private mappingCancel$ = new Subject<void>();
 
   private allSourceFields: FieldMeta[] = [];
+  private sourceFieldMap = new Map<string, FieldMeta>();
+  private targetFieldMap = new Map<string, FieldMeta>();
+  private destroyed = false;
+
+  // ---- streaming / rendering throttles ----
+  private static readonly MAX_LOG_LINES = 1000;
+  private static readonly UI_FLUSH_MS = 250;
+  private static readonly VALIDATION_TERMINAL = ['Validation Passed', 'Validation Warning', 'Validation Failed'];
+  private vBuf: ValidationFrameBuffer = { dirty: false, terminal: false, logs: [] };
+  private vFlushTimer: ReturnType<typeof setTimeout> | null = null;
+  private migLogBuf: string[] = [];
+  private migLogTimer: ReturnType<typeof setTimeout> | null = null;
+  private terminalRevealed = false;
+
+  // ---- validation error presentation ----
+  validationError: ValidationErrorInfo | null = null;
+  validationErrorSummary: ErrorSummaryItem[] = [];
+  errorSummaryIsSample = true;
+  showCleanColumns = true;
+  sortedErrorTableFields: MappingRow[] = [];
+  visibleErrorColumns: MappingRow[] = [];
+  errorColumnCount = 0;
+  private errorColumns = new Set<string>();
   private readonly allowOrderBy = true;
   private readonly PICKLIST_TYPES_BY_CRM: Record<string, string[]> = {
     salesforce: ['picklist', 'multipicklist'],
     hubspot: ['picklist'],
     zoho: ['picklist'],
-    zendesk: ['tagger', 'dropdown', 'multiselect'],
+    zendesk: ['tagger', 'dropdown', 'multiselect', 'status', 'priority', 'tickettype', 'customstatus', 'custom_status'],
   };
+
+  private normalizeFieldType(type: string | undefined | null): string {
+    return (type || '').toLowerCase().replace(/[^a-z0-9]/g, '');
+  }
+
+  private isPicklistTypeForCrm(crm: string, type: string | undefined | null): boolean {
+    const t = this.normalizeFieldType(type);
+    if (!t) return false;
+    const known = (this.PICKLIST_TYPES_BY_CRM[crm] || []).map((x) => this.normalizeFieldType(x));
+    if (known.includes(t)) return true;
+    return /picklist|dropdown|tagger|multiselect|singleselect|enumeration/.test(t);
+  }
+
+  private picklistDebugSeen = new Set<string>();
+  private debugPicklistSync(mapping: MappingRow, s: string | undefined, t: string | undefined, ok: boolean): void {
+    const key = `${mapping.sourceField}|${mapping.targetField}|${s}|${t}|${ok}`;
+    if (this.picklistDebugSeen.has(key)) return;
+    this.picklistDebugSeen.add(key);
+    console.debug('[PicklistSync]', {
+      source: `${this.sourceCrmId}:${mapping.sourceField}`, sourceType: s,
+      target: `${this.targetCrmId}:${mapping.targetField}`, targetType: t,
+      visible: ok
+    });
+  }
 
   private readonly SYSTEM_MANAGED_FIELDS = new Set<string>([
     'hs_object_id',
@@ -169,8 +249,43 @@ export class ApiMappingComponent implements OnInit, OnDestroy {
     'iscustomerportal'     // "Customer Portal Account"
   ]);
 
-  private isSystemManagedField(fieldName: string): boolean {
-    return this.SYSTEM_MANAGED_FIELDS.has((fieldName || '').toLowerCase());
+  private readonly SYSTEM_MANAGED_FIELDS_BY_CRM: Record<string, Set<string>> = {
+    salesforce: new Set<string>([
+      'lastvieweddate', 'lastreferenceddate', 'lastactivitydate', 'lastcurequestdate',
+      'lastcuupdatedate', 'photourl', 'masterrecordid'
+    ]),
+    hubspot: new Set<string>([
+      'hs_all_owner_ids', 'hs_all_team_ids', 'hs_all_accessible_team_ids',
+      'hs_created_by_user_id', 'hs_updated_by_user_id', 'hs_merged_object_ids',
+      'hs_user_ids_of_all_owners', 'hs_object_source', 'hs_object_source_id',
+      'hs_object_source_label', 'hs_object_source_detail_1', 'hs_object_source_detail_2',
+      'hs_object_source_detail_3', 'hs_object_source_user_id', 'lastmodifieddate', 'notes_last_updated',
+      'notes_last_contacted', 'notes_next_activity_date', 'num_notes', 'num_contacted_notes'
+    ]),
+    zendesk: new Set<string>([
+      'generated_timestamp', 'has_incidents', 'is_public', 'followup_ids', 'forum_topic_id',
+      'satisfaction_rating', 'satisfaction_probability', 'last_login_at', 'result_type',
+      'permanently_deleted', 'raw_subject', 'raw_description', 'ticket_form_id_readonly'
+    ]),
+    zoho: new Set<string>([
+      'last_activity_time', 'locked__s', 'record_image', 'change_log_time__s',
+      'unsubscribed_mode', 'unsubscribed_time', 'converted__s', 'process_flow', 'approved',
+      'approval', 'editable', 'review_process', 'review', 'orchestration', 'in_merge'
+    ])
+  };
+
+  private readonly SYSTEM_MANAGED_PREFIXES_BY_CRM: Record<string, string[]> = {
+    hubspot: ['hs_analytics_', 'hs_date_entered_', 'hs_date_exited_', 'hs_time_in_', 'hs_v2_date_', 'hs_v2_latest_time_'],
+    zoho: ['$']
+  };
+
+  private isSystemManagedField(fieldName: string, crm?: string): boolean {
+    const name = (fieldName || '').toLowerCase();
+    if (this.SYSTEM_MANAGED_FIELDS.has(name)) return true;
+    const c = (crm || '').toLowerCase();
+    if (!c) return false;
+    if (this.SYSTEM_MANAGED_FIELDS_BY_CRM[c]?.has(name)) return true;
+    return (this.SYSTEM_MANAGED_PREFIXES_BY_CRM[c] || []).some((prefix) => name.startsWith(prefix));
   }
 
   private isStandardZendeskObject(name: string): boolean {
@@ -201,6 +316,12 @@ export class ApiMappingComponent implements OnInit, OnDestroy {
   isGlobalLoading: boolean = false;
   globalLoadingText: string = 'Loading...';
   globalLoadingSubText: string = 'Please wait...';
+  isMigrationRunning = false;
+  migrationRecordProgress = { processed: 0, total: 0 };
+  migrationProgressAvailable = false;
+  elapsedMigrationSeconds = 0;
+  private migrationTimer: ReturnType<typeof setInterval> | null = null;
+  private migrationStartedAt = 0;
   // CRM Identifiers from previous step
   sourceCrmId: string = '';
   targetCrmId: string = '';
@@ -243,6 +364,7 @@ export class ApiMappingComponent implements OnInit, OnDestroy {
   isStrictMapping = false;
   hideMappedFields = false;
   selectedSourceObjectCount: number | null = null;
+  selectedSourceCountApproximate = false;   // true for scoped ({{MIGRATED:..}}) counts that may slightly overcount
   isSourceCountLoading = false;
   restrictMappingToQueryFields = true;
 
@@ -253,6 +375,24 @@ isProfileDropdownOpen = false;
   jobStatus = 'Idle';
   logMessages: string[] = [];
   customQuery: string = '';
+  scopeSuggestions: { field: string; parent: string; count: number; query: string }[] = [];
+  private migratedParents: Record<string, number> = {};
+  scopeJoin: 'AND' | 'OR' = 'AND';          // how several selected parent chips combine
+  private scopeSelectClause = '';           // 'SELECT <cols> FROM <object>' used when chips build the query (Salesforce)
+
+  private readonly zdScopeKeys: Record<string, string[]> = {
+    tickets: ['requester_id', 'submitter_id', 'assignee_id', 'organization_id', 'group_id'],
+    users: ['organization_id'],
+  };
+  private readonly zdParentAliases: Record<string, string[]> = {
+    organizations: ['Account'],
+    users: ['Contact', 'User'],
+    tickets: ['Case'],
+  };
+
+  get isZendeskScope(): boolean {
+    return (this.sourceCrmId || '').toLowerCase() === 'zendesk';
+  }
   isDefaultQuery: boolean = true;
   queryError: string | null = null;
   isPreviewLoading = false;
@@ -280,12 +420,10 @@ isProfileDropdownOpen = false;
   batchSize: number = 5000;
   migrationQueue: any[] = [];
 
-  // Files & Attachments (Salesforce -> Salesforce only)
   migrateAttachments = false;
   migrateFiles = false;
   pendingFileMigrationBudget: FileMigrationBudget | null = null;
 
-  // Pre-flight (informational)
   fileMigrationBudgetPreview: FileMigrationBudgetPreview | null = null;
   isCheckingFileMigrationBudget = false;
   fileMigrationBudgetPreviewError: string | null = null;
@@ -295,16 +433,25 @@ isProfileDropdownOpen = false;
     return this.sourceCrmId?.toLowerCase() === 'salesforce' && this.targetCrmId?.toLowerCase() === 'salesforce';
   }
 
-  private readonly FILE_MIGRATION_CRMS = ['salesforce', 'zoho', 'hubspot'];
-  private readonly SINGLE_FILE_TYPE_CRMS = ['zoho', 'hubspot'];
+  private readonly FILE_MIGRATION_CRMS = ['salesforce', 'zoho', 'hubspot', 'zendesk'];
+  private readonly SINGLE_FILE_TYPE_CRMS = ['zoho', 'hubspot', 'zendesk'];
 
   canSyncPicklist(mapping: MappingRow): boolean {
     if (!this.isPicklistSyncSupported || !mapping.sourceField || !mapping.targetField) return false;
-    const sourceTypes = this.PICKLIST_TYPES_BY_CRM[this.sourceCrmId.toLowerCase()];
-    const targetTypes = this.PICKLIST_TYPES_BY_CRM[this.targetCrmId.toLowerCase()];
-    const s = this.getFieldMeta(mapping.sourceField, 'source')?.type?.toLowerCase();
-    const t = this.getFieldMeta(mapping.targetField, 'target')?.type?.toLowerCase();
-    return !!s && !!t && sourceTypes.includes(s) && targetTypes.includes(t);
+    const s = this.getFieldMeta(mapping.sourceField, 'source')?.type;
+    const t = this.getFieldMeta(mapping.targetField, 'target')?.type;
+    // Zendesk standard (system) fields have fixed values that can't be created through the API, so the sync
+    // button is only offered for custom Zendesk fields. Zendesk flags each field as custom or standard.
+    const targetMeta = this.getFieldMeta(mapping.targetField, 'target');
+    const targetIsZendeskSystemField =
+      this.targetCrmId.toLowerCase() === 'zendesk' &&
+      (!!targetMeta && targetMeta.custom !== true ||
+       ['status', 'priority', 'tickettype', 'type', 'customstatus'].includes(this.normalizeFieldType(t)));
+    const ok = !targetIsZendeskSystemField &&
+               this.isPicklistTypeForCrm(this.sourceCrmId.toLowerCase(), s) &&
+               this.isPicklistTypeForCrm(this.targetCrmId.toLowerCase(), t);
+    this.debugPicklistSync(mapping, s, t, ok);
+    return ok;
   }
 
    get isPicklistSyncSupported(): boolean {
@@ -327,35 +474,162 @@ get isSourceSingleFileType(): boolean {
   return this.SINGLE_FILE_TYPE_CRMS.includes(this.sourceCrmId?.toLowerCase());
 }
 
+private crmLabel(crm: string): string {
+  const labels: Record<string, string> = { salesforce: 'Salesforce', zoho: 'Zoho', hubspot: 'HubSpot', zendesk: 'Zendesk' };
+  return labels[crm] || crm;
+}
+
 get fileMigrationNotes(): string[] {
   const s = this.sourceCrmId?.toLowerCase();
   const t = this.targetCrmId?.toLowerCase();
   const notes: string[] = [];
+  if (s === 'salesforce' && t === 'salesforce') notes.push('Attachments (legacy) and Salesforce Files can be migrated separately; select one or both.');
+  if (s === 'salesforce' && t !== 'salesforce') notes.push('Both legacy Attachments and Files from Salesforce are sent to ' + this.crmLabel(t) + ' as attachments on the migrated record.');
+  if (s === 'zoho') notes.push('Zoho has a single attachment type, so one option migrates all attachments on the record.');
+  if (s === 'zendesk') notes.push('Zendesk ticket/comment attachments are migrated as one file type.');
   if (t === 'zoho') notes.push('Zoho accepts attachments up to 20 MB per file; larger files are reported as errors.');
   if (s === 'hubspot') notes.push('Files attached to a record\'s Notes, Calls, Meetings and Tasks are migrated from HubSpot (files in the standalone Files tool are not).');
   if (s === 'zoho' && t === 'salesforce') notes.push('Zoho attachments are created as Salesforce Files.');
+  if (notes.length) notes.push('Files are moved only for records that are migrated in this run, and each file transfer uses API calls from the daily limit.');
   return notes;
 }
 
   recentQueries: string[] = [];
   // --- MONACO EDITOR CONFIGURATION ---
   editorOptions = {
-    theme: 'vs', // Use 'vs-dark' if you want a dark code editor!
-    language: 'sql', // Highlights SELECT, WHERE, AND, OR automatically
-    minimap: { enabled: false }, // Hides the code minimap on the right
-    scrollBeyondLastLine: false,
-    wordWrap: 'on',
-    lineNumbers: 'off',
-    renderLineHighlight: 'none',
-    fontSize: 13,
-    padding: { top: 10, bottom: 10 },
-    suggestOnTriggerCharacters: true,
-    automaticLayout: true // re-fits the editor when its container is resized/expanded
-  };
+  theme: 'vs',
+  language: 'sql',
+  minimap: { enabled: false },
+  scrollBeyondLastLine: false,
+  wordWrap: 'on',
+  lineNumbers: 'off',
+  renderLineHighlight: 'none',
+  fontSize: 13,
+  padding: { top: 10, bottom: 10 },
+  suggestOnTriggerCharacters: true,
+  automaticLayout: true,
+  fixedOverflowWidgets: true // hover / marker / suggest widgets render outside the overflow:hidden wrapper
+};;
 
   // --- EXPANDABLE QUERY EDITOR ---
   isQueryEditorExpanded = false;
   queryEditorHeight = 120; // px; also changes when the user drags the resize handle
+
+  async loadMigratedParents(): Promise<void> {
+    try {
+      const res = await this.connectivity.guardedFetch(
+        `${environment.apiUrl}/api/metadata/migrated-parents?sourceCrm=${this.sourceCrmId}&targetCrm=${this.targetCrmId}`,
+        { headers: { Authorization: `Bearer ${localStorage.getItem('supabase_token') || ''}` } }
+      );
+      this.migratedParents = res.ok ? (await res.json()).parents || {} : {};
+    } catch {
+      this.migratedParents = {};
+    }
+    this.buildScopeSuggestions();
+    this.cdr.detectChanges();
+  }
+
+  buildScopeSuggestions(): void {
+    this.scopeSuggestions = [];
+    const crm = (this.sourceCrmId || '').toLowerCase();
+    // Zoho excluded: the Id map stores truncated Ids
+    if (!this.selectedSourceObject || (crm !== 'salesforce' && crm !== 'zendesk')) return;
+
+    const fields = this.allSourceFields.length > 0 ? this.allSourceFields : this.sourceFields;
+
+    if (crm === 'zendesk') {
+      // Zendesk search syntax (standard objects only): <field>:{{MIGRATED:<parent>}}
+      if (!this.isStandardZendeskObject(this.selectedSourceObject)) return;
+      const raw = this.selectedSourceObject.toLowerCase();
+      const allowed = this.zdScopeKeys[raw.endsWith('s') ? raw : `${raw}s`] || [];
+      this.scopeSelectClause = '';
+
+      const seenZd = new Set<string>();
+      for (const f of fields) {
+        if (!allowed.includes(f.name)) continue;
+        for (const parent of (f.referenceTo || [])) {
+          const count = [parent, ...(this.zdParentAliases[parent.toLowerCase()] || [])]
+            .reduce((n, k) => n + (this.migratedParents[k] || 0), 0);
+          const key = `${f.name}|${parent}`;
+          if (count > 0 && !seenZd.has(key)) {
+            seenZd.add(key);
+            this.scopeSuggestions.push({ field: f.name, parent, count, query: `${f.name}:{{MIGRATED:${parent}}}` });
+          }
+        }
+      }
+      return;
+    }
+
+    const cols = ['Id', ...fields
+      .filter((f) => f.name !== 'Id' && !f.name.startsWith('System'))
+      .slice(0, 15)
+      .map((f) => f.name)].join(', ');
+
+    this.scopeSelectClause = `SELECT ${cols} FROM ${this.selectedSourceObject}`;
+
+    const seen = new Set<string>();
+    for (const f of fields) {
+      for (const parent of (f.referenceTo || [])) {
+        const count = this.migratedParents[parent] || 0;
+        const key = `${f.name}|${parent}`;
+        if (count > 0 && parent !== this.selectedSourceObject && !seen.has(key)) {
+          seen.add(key);
+          this.scopeSuggestions.push({
+            field: f.name, parent, count,
+            query: `SELECT ${cols} FROM ${this.selectedSourceObject} WHERE ${f.name} IN ({{MIGRATED:${parent}}})`
+          });
+        }
+      }
+    }
+  }
+
+  private scopeCondition(s: { field: string; parent: string }): string {
+    return this.isZendeskScope ? `${s.field}:{{MIGRATED:${s.parent}}}` : `${s.field} IN ({{MIGRATED:${s.parent}}})`;
+  }
+
+  isScopeActive(s: { field: string; parent: string }): boolean {
+    const esc = (v: string) => v.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+    const re = this.isZendeskScope
+      ? new RegExp(String.raw`\b${esc(s.field)}\s*:\s*\{\{\s*MIGRATED\s*:\s*${esc(s.parent)}\s*\}\}`, 'i')
+      : new RegExp(String.raw`\b${esc(s.field)}\s+IN\s*\(\s*\{\{\s*MIGRATED\s*:\s*${esc(s.parent)}\s*\}\}\s*\)`, 'i');
+    return re.test(this.customQuery || '');
+  }
+
+  get activeScopeCount(): number {
+    return this.scopeSuggestions.filter((x) => this.isScopeActive(x)).length;
+  }
+
+  useScopeSuggestion(s: { field: string; parent: string; query: string }): void {
+    const active = this.scopeSuggestions.filter((x) => this.isScopeActive(x));
+    const next = this.isScopeActive(s)
+      ? active.filter((x) => !(x.field === s.field && x.parent === s.parent))
+      : [...active, s];
+    this.applyScopeSelection(next);
+  }
+
+  setScopeJoin(join: 'AND' | 'OR'): void {
+    this.scopeJoin = join;
+    this.applyScopeSelection(this.scopeSuggestions.filter((x) => this.isScopeActive(x)));
+  }
+
+  private applyScopeSelection(selected: { field: string; parent: string }[]): void {
+    let q: string;
+    if (this.isZendeskScope) {
+      // keep whatever else the user typed (status:open ...), replace only the scope terms
+      const base = (this.customQuery || '')
+        .replace(/-?\w+\s*:\s*\{\{\s*MIGRATED\s*:\s*\w+\s*\}\}/gi, ' ')
+        .replace(/\s+/g, ' ')
+        .trim();
+      q = [base, ...selected.map((x) => this.scopeCondition(x))].filter(Boolean).join(' ');
+    } else {
+      q = selected.length
+        ? `${this.scopeSelectClause} WHERE ${selected.map((x) => this.scopeCondition(x)).join(` ${this.scopeJoin} `)}`
+        : this.scopeSelectClause;
+    }
+    this.customQuery = q;
+    this.isDefaultQuery = false;
+    this.monacoEditorInstance?.setValue(q);
+  }
 
   toggleQueryEditorSize(): void {
     this.isQueryEditorExpanded = !this.isQueryEditorExpanded;
@@ -390,7 +664,7 @@ get fileMigrationNotes(): string[] {
 
   this.sourceSystem = this.sourceCrmId;
   this.targetSystem = this.targetCrmId;
-  this.migrationTimeFilter.field = this.timeFilterFieldOptions[0]?.value || '';
+  this.migrationTimeFilter.field = this.timeFilterFieldOptions[0]?.value || ''; this.syncTimeFilterField();
   this.batchSize = this.batchConfig.default;
 
   localStorage.setItem('source_crm_slot', this.sourceCrmId);
@@ -449,6 +723,8 @@ private showSchemaLoader(): void {
     this.migrationSocket = null;
     this.isLoading = false;
     this.isGlobalLoading = false;
+    this.isMigrationRunning = false;
+    this.stopMigrationTimer();
     this.isValidating = false;
     this.pendingFileMigrationBudget = null;
 
@@ -462,6 +738,12 @@ private showSchemaLoader(): void {
   }
 
   ngOnDestroy() {
+    this.destroyed = true;
+    this.isMigrationRunning = false;
+    this.stopMigrationTimer();
+    if (this.vFlushTimer) clearTimeout(this.vFlushTimer);
+    if (this.migLogTimer) clearTimeout(this.migLogTimer);
+    clearTimeout(this.lockRefreshTimer);
     this.mappingCancel$.next();
     this.mappingCancel$.complete();
 
@@ -567,9 +849,22 @@ private showSchemaLoader(): void {
     }
   }
 
+  private qfCacheKey = '';
+  private qfCacheValue: string[] | null = null;
+  private qfSetSource: string[] | null = null;
+  private qfSetValue: Set<string> | null = null;
+
   getQuerySelectedFields(): string[] | null {
     const crm = (this.sourceCrmId || '').toLowerCase();
     const query = (this.customQuery || '').trim();
+    const key = `${crm}|${this.selectedSourceObject}|${query}`;
+    if (key === this.qfCacheKey) return this.qfCacheValue;
+    this.qfCacheValue = this.computeQuerySelectedFields(crm, query);
+    this.qfCacheKey = key;
+    return this.qfCacheValue;
+  }
+
+  private computeQuerySelectedFields(crm: string, query: string): string[] | null {
     if (!query) return null;
 
     switch (crm) {
@@ -588,6 +883,10 @@ private showSchemaLoader(): void {
   private normalizeSql(query: string): string {
     return (query || '').replace(/\s+/g, ' ').trim();
   }
+
+  private maskQuotedStrings(query: string): string {
+  return query.replace(/"(?:[^"\\]|\\.)*"/g, (m) => 'Q'.repeat(m.length));
+}
 
   private getTopLevelFromObject(sql: string): string | null {
     let depth = 0;
@@ -742,6 +1041,7 @@ private showSchemaLoader(): void {
 
 migrationTimeFilter = {
   field: '',
+  fieldType: '' as string, // 'date' for HubSpot date-only properties, otherwise ''
   startDate: '' as string, // ISO yyyy-MM-dd
   endDate: '' as string,   // ISO yyyy-MM-dd
   utcOffsetMinutes: -new Date().getTimezoneOffset()
@@ -757,22 +1057,78 @@ get timeFilterFieldOptions(): { value: string; label: string }[] {
       { value: 'Created_Time', label: 'Created' }
     ];
   }
-  if (crm === 'zendesk') {
-    return [
-      { value: 'updated', label: 'Last Updated' },
-      { value: 'created', label: 'Created' }
-    ];
-  }
-  if (crm === 'hubspot') {
-    return [
-      { value: 'hs_lastmodifieddate', label: 'Last Modified' },
-      { value: 'createdate', label: 'Created' }
-    ];
-  }
+  if (crm === 'zendesk') return this.zendeskTimeFilterOptions();
+  if (crm === 'hubspot') return this.hubspotTimeFilterOptions();
   return [
     { value: 'LastModifiedDate', label: 'Last Modified' },
     { value: 'CreatedDate', label: 'Created' }
   ];
+}
+
+// Zendesk search objects have more searchable dates than the generic created / updated pair
+private zendeskSearchObjectKind(): 'ticket' | 'user' | 'organization' | null {
+  let n = (this.selectedSourceObject || '').toLowerCase();
+  if (n.endsWith('s')) n = n.slice(0, -1);
+  return n === 'ticket' || n === 'user' || n === 'organization' ? n : null;
+}
+
+private zendeskTimeFilterOptions(): { value: string; label: string }[] {
+  const base = [
+    { value: 'updated', label: 'Last Updated' },
+    { value: 'created', label: 'Created' }
+  ];
+  switch (this.zendeskSearchObjectKind()) {
+    case 'ticket':
+      return [...base, { value: 'solved', label: 'Solved' }, { value: 'due_date', label: 'Due Date' }];
+    case 'user':
+      return [...base, { value: 'last_login', label: 'Last Login' }];
+    default:
+      return base; // organizations, groups, macros, triggers, views and custom objects
+  }
+}
+
+// HubSpot: offer the date properties this object really has (contacts, companies, deals, tickets, custom objects...)
+private hubspotTimeFilterOptions(): { value: string; label: string }[] {
+  const fallback = [
+    { value: 'hs_lastmodifieddate', label: 'Last Modified' },
+    { value: 'createdate', label: 'Created' }
+  ];
+  // per-stage / per-pipeline timestamps would bury the useful fields
+  const noisy = ['hs_date_entered_', 'hs_date_exited_', 'hs_v2_date_', 'hs_v2_latest_time_', 'hs_time_in_'];
+  const dates = this.allSourceFields.filter((f) => f.type === 'date' && !noisy.some((p) => f.name.startsWith(p)));
+  if (!dates.length) return fallback;
+  // custom objects use hs_createdate, standard objects use createdate
+  const rank = (n: string) => (/^(hs_)?lastmodifieddate$/.test(n) ? 0 : /^(hs_)?createdate$/.test(n) ? 1 : 2);
+  const used = new Set<string>();
+  return dates
+    .slice()
+    .sort((a, b) => rank(a.name) - rank(b.name) || (a.label || a.name).localeCompare(b.label || b.name))
+    .map((f) => {
+      let label = rank(f.name) === 0 ? 'Last Modified' : rank(f.name) === 1 ? 'Created' : f.label || f.name;
+      if (used.has(label)) label = `${label} (${f.name})`;
+      used.add(label);
+      return { value: f.name, label };
+    });
+}
+
+private currentTimeFilterFieldType(): string {
+  if ((this.sourceSystem || '').toLowerCase() !== 'hubspot') return '';
+  const meta = this.allSourceFields.find((f) => f.name === this.migrationTimeFilter.field);
+  return meta?.hubspotType === 'date' ? 'date' : '';
+}
+
+// Keep the chosen date field valid for the selected object (call after the object or its fields change)
+syncTimeFilterField(): void {
+  const options = this.timeFilterFieldOptions;
+  if (!options.some((o) => o.value === this.migrationTimeFilter.field)) {
+    this.migrationTimeFilter.field = options[0]?.value || '';
+  }
+  this.migrationTimeFilter.fieldType = this.currentTimeFilterFieldType();
+}
+
+onTimeFilterFieldChange(): void {
+  this.migrationTimeFilter.fieldType = this.currentTimeFilterFieldType();
+  this.triggerLivePreview();
 }
 
 get todayIsoDate(): string {
@@ -919,7 +1275,12 @@ private getFilterSuffix(): string {
 
 get isEligibleForTimeFilter(): boolean {
   const crm = this.sourceSystem?.toLowerCase();
-  return crm === 'salesforce' || crm === 'zoho' || crm === 'zendesk' || crm === 'hubspot';
+  return crm === 'salesforce' || crm === 'zoho' || crm === 'hubspot';
+}
+
+/** Zendesk shows the Filter helper in the Field Mapping header, where the other CRMs show the Migration Filter. */
+get isFilterHelperInMappingHeader(): boolean {
+  return (this.sourceCrmId || '').toLowerCase() === 'zendesk' && this.isFilterHelperCrm;
 }
 
   onQueryEdited() {
@@ -932,7 +1293,11 @@ get isEligibleForTimeFilter(): boolean {
     if (!this.restrictMappingToQueryFields) return null;
     const querySelectedFields = this.getQuerySelectedFields();
     if (!querySelectedFields) return null;
-    return new Set(querySelectedFields.map((f) => f.toLowerCase()));
+    if (querySelectedFields !== this.qfSetSource) {
+      this.qfSetSource = querySelectedFields;
+      this.qfSetValue = new Set(querySelectedFields.map((f) => f.toLowerCase()));
+    }
+    return this.qfSetValue;
   }
 
   private restrictToQueryFields<T extends { sourceField: string }>(rows: T[]): T[] {
@@ -1033,7 +1398,7 @@ toggleProfileDropdown(event: Event): void {
   }
 
   getFieldMeta(fieldName: string, side: 'source' | 'target'): FieldMeta | undefined {
-    return side === 'source' ? this.sourceFields.find((f) => f.name === fieldName) : this.targetFields.find((f) => f.name === fieldName);
+    return (side === 'source' ? this.sourceFieldMap : this.targetFieldMap).get(fieldName);
   }
 
   getFieldTypeBadge(type: string | undefined): string {
@@ -1058,6 +1423,9 @@ toggleProfileDropdown(event: Event): void {
   private static readonly NUMERIC_TYPES = ['number', 'integer', 'double', 'currency', 'percent', 'float'];
   private static readonly DATE_TYPES = ['date', 'datetime'];
   private static readonly TEXT_TARGET_TYPES = ['string', 'text', 'textarea', 'picklist', 'reference'];
+  // Numeric source values (e.g. Zendesk ids) can always be written losslessly to a plain text field.
+  // picklist/reference are intentionally excluded so those mappings keep their existing behaviour.
+  private static readonly TEXT_ONLY_TARGET_TYPES = ['string', 'text', 'textarea'];
 
   areTypesCompatible(srcTypeRaw: string | undefined, tgtTypeRaw: string | undefined): boolean {
     const srcType = (srcTypeRaw || 'string').toLowerCase();
@@ -1067,6 +1435,7 @@ toggleProfileDropdown(event: Event): void {
     if (srcType === tgtType) return true;
     if (srcType.includes('string') && ApiMappingComponent.TEXT_TARGET_TYPES.includes(tgtType)) return true;
     if (ApiMappingComponent.NUMERIC_TYPES.includes(srcType) && ApiMappingComponent.NUMERIC_TYPES.includes(tgtType)) return true;
+    if (ApiMappingComponent.NUMERIC_TYPES.includes(srcType) && ApiMappingComponent.TEXT_ONLY_TARGET_TYPES.includes(tgtType)) return true;
     if (ApiMappingComponent.DATE_TYPES.includes(srcType) && ApiMappingComponent.DATE_TYPES.includes(tgtType)) return true;
     return false;
   }
@@ -1548,6 +1917,7 @@ toggleProfileDropdown(event: Event): void {
   this.isHistoryDropdownOpen = false;
   this.isProfileDropdownOpen = false;
   this.isMigrationFilterOpen = false;
+  if (this.isFilterHelperInMappingHeader) this.isFilterHelperOpen = false;
 }
 
 toggleMigrationFilterDropdown(event: Event) {
@@ -1582,10 +1952,10 @@ startReviewPanelDrag(event: MouseEvent): void {
   const rect = panelEl.getBoundingClientRect();
   this.reviewPanelDragOffset = { x: event.clientX - rect.left, y: event.clientY - rect.top };
   this.reviewPanelDragging = true;
+  this.beginDrag((e) => this.onReviewPanelDrag(e), () => (this.reviewPanelDragging = false));
   event.preventDefault();
 }
 
-@HostListener('document:mousemove', ['$event'])
 onReviewPanelDrag(event: MouseEvent): void {
   if (!this.reviewPanelDragging) return;
 
@@ -1597,10 +1967,6 @@ onReviewPanelDrag(event: MouseEvent): void {
   this.reviewPanelTop = Math.min(Math.max(event.clientY - this.reviewPanelDragOffset.y, 0), maxTop);
 }
 
-@HostListener('document:mouseup')
-onReviewPanelDragEnd(): void {
-  this.reviewPanelDragging = false;
-}
 
   // --- ADD THIS TEMPLATE CONSTANT ---
   readonly ZENDESK_CUSTOM_OBJECT_TEMPLATE = `/* Zendesk Custom Object Query Template 
@@ -1639,8 +2005,510 @@ onReviewPanelDragEnd(): void {
   ]
 }`;
 
+  // ==========================================================
+  // FILTER HELPER (Zendesk + HubSpot)
+  // ==========================================================
+  isFilterHelperOpen = false;
+  filterHelperApplied = false;
+  filterHelperJoin: 'AND' | 'OR' = 'AND';
+  filterConditions: FilterCondition[] = [];
+  private fhFieldsCache: { key: any; mode: string | null; list: { name: string; label: string }[] } | null = null;
+
+  get filterHelperMode(): 'zendesk-search' | 'zendesk-custom' | 'hubspot' | null {
+    if (!this.selectedSourceObject) return null;
+    const crm = (this.sourceCrmId || '').toLowerCase();
+    if (crm === 'hubspot') return 'hubspot';
+    if (crm === 'zendesk') {
+      return this.isStandardZendeskObject(this.selectedSourceObject) ? 'zendesk-search' : 'zendesk-custom';
+    }
+    return null;
+  }
+
+  get isFilterHelperCrm(): boolean {
+    return this.filterHelperMode !== null;
+  }
+
+  get filterHelperAllowsOr(): boolean {
+    return this.filterHelperMode !== 'zendesk-search';
+  }
+
+  private get filterBaseFields(): FieldMeta[] {
+    // allSourceFields keeps read-only fields such as created / updated dates, which are valid to filter on
+    return this.allSourceFields.length ? this.allSourceFields : this.sourceFields;
+  }
+
+  get filterHelperFields(): { name: string; label: string }[] {
+    const mode = this.filterHelperMode;
+    const base = this.filterBaseFields;
+    if (this.fhFieldsCache && this.fhFieldsCache.key === base && this.fhFieldsCache.mode === mode) {
+      return this.fhFieldsCache.list;
+    }
+    const list = base
+      .filter((f) => !!f.name)
+      .map((f) => ({ name: f.name, label: f.label || f.name }))
+      .sort((a, b) => a.label.localeCompare(b.label));
+    this.fhFieldsCache = { key: base, mode, list };
+    return list;
+  }
+
+  // ---- what kind of value a field holds (drives the conditions and the input shown) ----
+  getFilterKind(fieldName: string): 'date' | 'number' | 'boolean' | 'picklist' | 'text' {
+    const meta = this.filterBaseFields.find((f) => f.name === fieldName);
+    const t = (meta?.type || '').toLowerCase();
+    if (t.includes('date') || t === 'time') return 'date';
+    if (['number', 'integer', 'int', 'double', 'decimal', 'currency', 'percent', 'long'].includes(t)) return 'number';
+    if (['boolean', 'bool', 'checkbox'].includes(t)) return 'boolean';
+    if (t.includes('picklist') || t.includes('enumeration') || t === 'dropdown' || t === 'tagger' || t.includes('select')) return 'picklist';
+    if ((meta?.picklistValues || []).length > 0) return 'picklist';
+    return 'text';
+  }
+
+  getFilterValueOptions(c: FilterCondition): string[] {
+    const meta = this.filterBaseFields.find((f) => f.name === c.field);
+    const kind = this.getFilterKind(c.field);
+    if (kind === 'boolean') return ['true', 'false'];
+    return (meta?.picklistValues || [])
+      .map((v: any) => (v && typeof v === 'object' ? (v.value ?? v.label ?? '') : v))
+      .map((v: any) => String(v))
+      .filter((v: string) => v !== '');
+  }
+
+  getFilterOperators(c: FilterCondition): { value: string; label: string }[] {
+    const mode = this.filterHelperMode;
+    const kind = this.getFilterKind(c.field);
+    const isOrdinal = ['status', 'priority'].includes((c.field || '').toLowerCase());
+
+    if (mode === 'zendesk-search') {
+      switch (kind) {
+        case 'date':
+          return [
+            { value: '>=', label: 'is on or after' }, { value: '<=', label: 'is on or before' },
+            { value: '>', label: 'is after' }, { value: '<', label: 'is before' },
+            { value: ':', label: 'is on' }, { value: 'between', label: 'is between (date range)' }
+          ];
+        case 'number':
+          return [
+            { value: ':', label: 'equals' }, { value: '-:', label: 'does not equal' },
+            { value: '>', label: 'is greater than' }, { value: '<', label: 'is less than' },
+            { value: '>=', label: 'is greater than or equal' }, { value: '<=', label: 'is less than or equal' },
+            { value: 'between', label: 'is between' }
+          ];
+        case 'boolean':
+          return [{ value: ':', label: 'is' }];
+        case 'picklist':
+          return [
+            { value: ':', label: 'is' }, { value: '-:', label: 'is not' },
+            ...(isOrdinal ? [{ value: '<', label: 'is lower than' }, { value: '>', label: 'is higher than' }] : [])
+          ];
+        default:
+          return [{ value: ':', label: 'is / contains word' }, { value: '-:', label: 'is not' }, { value: '*', label: 'starts with' }];
+      }
+    }
+
+    if (mode === 'zendesk-custom') {
+      switch (kind) {
+        case 'date':
+        case 'number':
+          return [
+            { value: '$gte', label: kind === 'date' ? 'is on or after' : 'is greater than or equal' },
+            { value: '$lte', label: kind === 'date' ? 'is on or before' : 'is less than or equal' },
+            { value: '$gt', label: kind === 'date' ? 'is after' : 'is greater than' },
+            { value: '$lt', label: kind === 'date' ? 'is before' : 'is less than' },
+            { value: '$eq', label: kind === 'date' ? 'is on' : 'equals' },
+            { value: 'between', label: kind === 'date' ? 'is between (date range)' : 'is between' }
+          ];
+        default:
+          return [{ value: '$eq', label: 'equals' }];
+      }
+    }
+
+    if (mode === 'hubspot') {
+      const emptyOps = [{ value: 'HAS_PROPERTY', label: 'has a value' }, { value: 'NOT_HAS_PROPERTY', label: 'is empty' }];
+      switch (kind) {
+        case 'date':
+          return [
+            { value: 'GTE', label: 'is on or after' }, { value: 'LTE', label: 'is on or before' },
+            { value: 'GT', label: 'is after' }, { value: 'LT', label: 'is before' },
+            { value: 'EQ', label: 'is on' }, { value: 'between', label: 'is between (date range)' }, ...emptyOps
+          ];
+        case 'number':
+          return [
+            { value: 'EQ', label: 'equals' }, { value: 'NEQ', label: 'does not equal' },
+            { value: 'GT', label: 'is greater than' }, { value: 'GTE', label: 'is greater than or equal' },
+            { value: 'LT', label: 'is less than' }, { value: 'LTE', label: 'is less than or equal' },
+            { value: 'between', label: 'is between' }, ...emptyOps
+          ];
+        case 'boolean':
+          return [{ value: 'EQ', label: 'is' }, ...emptyOps];
+        case 'picklist':
+          return [
+            { value: 'EQ', label: 'is' }, { value: 'NEQ', label: 'is not' },
+            { value: 'IN', label: 'is any of (comma separated)' }, { value: 'NOT_IN', label: 'is none of (comma separated)' }, ...emptyOps
+          ];
+        default:
+          return [
+            { value: 'EQ', label: 'equals' }, { value: 'NEQ', label: 'does not equal' },
+            { value: 'CONTAINS_TOKEN', label: 'contains word' },
+            { value: 'IN', label: 'is any of (comma separated)' }, { value: 'NOT_IN', label: 'is none of (comma separated)' }, ...emptyOps
+          ];
+      }
+    }
+    return [];
+  }
+
+  operatorNeedsValue(op: string): boolean {
+    return op !== 'HAS_PROPERTY' && op !== 'NOT_HAS_PROPERTY';
+  }
+
+  getFilterInputType(c: FilterCondition): 'none' | 'text' | 'number' | 'date' | 'select' | 'dateRange' | 'numberRange' {
+    if (!this.operatorNeedsValue(c.operator)) return 'none';
+    const kind = this.getFilterKind(c.field);
+    if (c.operator === 'between') return kind === 'date' ? 'dateRange' : 'numberRange';
+    if (c.operator === 'IN' || c.operator === 'NOT_IN') return 'text';
+    if (kind === 'date') return 'date';
+    if (kind === 'number') return 'number';
+    if (kind === 'boolean') return 'select';
+    if (kind === 'picklist' && this.getFilterValueOptions(c).length > 0) return 'select';
+    return 'text';
+  }
+
+  getFilterPlaceholder(c: FilterCondition): string {
+    if (c.operator === 'IN' || c.operator === 'NOT_IN') return 'value1, value2';
+    if (c.operator === '*') return 'Starts with...';
+    return 'Value';
+  }
+
+  get filterHelperTips(): string[] {
+    switch (this.filterHelperMode) {
+      case 'zendesk-search':
+        return [
+          'All conditions must match (AND).',
+          'For a date range pick "is between" and choose the two dates.',
+          'Status and Priority use Zendesk\'s fixed values. "Status is lower than solved" means new, open, pending or hold.',
+          'Values with spaces are wrapped in quotes for you.'
+        ];
+      case 'zendesk-custom':
+        return [
+          'Choose AND to match all conditions, or OR to match any.',
+          'Field keys get the custom_object_fields. prefix automatically.',
+          'Dates are sent as YYYY-MM-DD (date-time fields cover the whole day).'
+        ];
+      case 'hubspot':
+        return [
+          'AND = every condition must match. OR = any condition can match.',
+          'HubSpot allows up to 6 filters with AND and 5 conditions with OR.',
+          'For "is any of", separate values with commas.'
+        ];
+      default:
+        return [];
+    }
+  }
+
+  get filterHelperPresets(): { key: string; label: string }[] {
+    const mode = this.filterHelperMode;
+    const has = (n: string) => this.filterHelperFields.some((f) => f.name.toLowerCase() === n);
+    const list: { key: string; label: string }[] = [];
+    if (mode === 'hubspot') {
+      if (has('createdate')) list.push({ key: 'created30', label: 'Created in the last 30 days' });
+      if (has('hs_lastmodifieddate')) list.push({ key: 'updated7', label: 'Updated in the last 7 days' });
+    } else if (mode === 'zendesk-search') {
+      list.push({ key: 'created30', label: 'Created in the last 30 days' });
+      list.push({ key: 'updated7', label: 'Updated in the last 7 days' });
+      if ((this.selectedSourceObject || '').toLowerCase().startsWith('ticket')) {
+        list.push({ key: 'open', label: 'Open tickets' });
+        list.push({ key: 'unsolved', label: 'Unsolved tickets' });
+        list.push({ key: 'highprio', label: 'High or urgent priority' });
+      }
+    }
+    return list;
+  }
+
+  get filterHelperMaxConditions(): number {
+    if (this.filterHelperMode === 'hubspot') return this.filterHelperJoin === 'OR' ? 5 : 6;
+    return 10;
+  }
+
+  get isFilterHelperOverLimit(): boolean {
+    if (this.filterHelperMode === 'hubspot' && this.filterHelperJoin === 'AND') {
+      // a "between" condition becomes two HubSpot filters
+      const n = this.filterConditions.reduce((sum, c) => sum + (c.operator === 'between' ? 2 : 1), 0);
+      return n > 6;
+    }
+    return this.filterConditions.length > this.filterHelperMaxConditions;
+  }
+
+  toggleFilterHelper(): void {
+    this.isFilterHelperOpen = !this.isFilterHelperOpen;
+    if (this.isFilterHelperOpen && this.filterConditions.length === 0) this.addFilterCondition(true);
+  }
+
+  toggleFilterHelperDropdown(event: Event): void {
+    event.stopPropagation();
+    const wasOpen = this.isFilterHelperOpen;
+    this.closeAllDropdowns();
+    this.isFilterHelperOpen = !wasOpen;
+    if (this.isFilterHelperOpen && this.filterConditions.length === 0) this.addFilterCondition(true);
+  }
+
+  clearFilterHelper(): void {
+    const wasApplied = this.filterHelperApplied;
+    this.resetFilterHelper();
+    if (wasApplied && this.selectedSourceObject) {
+      this.buildDefaultQuery(this.selectedSourceObject);
+      this.onQueryEdited();
+      this.monacoEditorInstance?.setValue(this.customQuery);
+      this.applyFilter();
+    }
+    this.addFilterCondition(true);
+  }
+
+  private get filterHelperCompleteConditions(): FilterCondition[] {
+    return this.filterConditions.filter((c) => this.isConditionComplete(c));
+  }
+
+  get hasFilterHelperConditions(): boolean {
+    return this.filterHelperCompleteConditions.length > 0;
+  }
+
+  get filterHelperSummary(): string {
+    const conds = this.filterHelperCompleteConditions;
+    if (conds.length === 0) return 'No Filter';
+    if (conds.length > 1) return `${conds.length} conditions`;
+    const c = conds[0];
+    const field = this.filterHelperFields.find((f) => f.name === c.field)?.label || c.field;
+    const op = this.getFilterOperators(c).find((o) => o.value === c.operator)?.label || c.operator;
+    const value = c.value2 ? `${c.value} – ${c.value2}` : c.value;
+    const text = [field, op, value].filter((x) => !!x).join(' ');
+    return text.length > 40 ? `${text.slice(0, 39)}…` : text;
+  }
+
+  resetFilterHelper(): void {
+    this.filterHelperApplied = false;
+    this.filterConditions = [];
+    this.filterHelperJoin = 'AND';
+    this.fhFieldsCache = null;
+  }
+
+  private newCondition(field: string): FilterCondition {
+    const c: FilterCondition = { field, operator: '', value: '', value2: '' };
+    c.operator = this.getFilterOperators(c)[0]?.value || '';
+    return c;
+  }
+
+  addFilterCondition(silent = false): void {
+    if (this.filterConditions.length >= this.filterHelperMaxConditions) {
+      if (!silent) this.toastr.info(`You can add up to ${this.filterHelperMaxConditions} conditions here.`, 'Filter helper');
+      return;
+    }
+    this.filterConditions.push(this.newCondition(this.filterHelperFields[0]?.name || ''));
+  }
+
+  removeFilterCondition(index: number): void {
+    this.filterConditions.splice(index, 1);
+  }
+
+  onFilterFieldChange(c: FilterCondition): void {
+    c.value = '';
+    c.value2 = '';
+    c.operator = this.getFilterOperators(c)[0]?.value || '';
+  }
+
+  onFilterOperatorChange(c: FilterCondition): void {
+    c.value = '';
+    c.value2 = '';
+  }
+
+  private isoDaysAgo(days: number): string {
+    const d = new Date();
+    d.setDate(d.getDate() - days);
+    const mm = String(d.getMonth() + 1).padStart(2, '0');
+    const dd = String(d.getDate()).padStart(2, '0');
+    return `${d.getFullYear()}-${mm}-${dd}`;
+  }
+
+  applyFilterPreset(key: string): void {
+    this.filterHelperJoin = 'AND';
+    const hub = this.filterHelperMode === 'hubspot';
+    const make = (field: string, op: string, value: string) => {
+      const c = this.newCondition(field);
+      c.operator = op;
+      c.value = value;
+      return c;
+    };
+    switch (key) {
+      case 'created30':
+        this.filterConditions = [make(hub ? 'createdate' : 'created_at', hub ? 'GTE' : '>=', this.isoDaysAgo(30))];
+        break;
+      case 'updated7':
+        this.filterConditions = [make(hub ? 'hs_lastmodifieddate' : 'updated_at', hub ? 'GTE' : '>=', this.isoDaysAgo(7))];
+        break;
+      case 'open':
+        this.filterConditions = [make('status', ':', 'open')];
+        break;
+      case 'unsolved':
+        this.filterConditions = [make('status', '<', 'solved')];
+        break;
+      case 'highprio':
+        this.filterConditions = [make('priority', '>', 'normal')];
+        break;
+    }
+  }
+
+  private getExistingQueryArray(key: 'properties' | 'fields'): any[] | null {
+    const clean = (this.customQuery || '').replace(/\/\*[\s\S]*?\*\//g, '').trim();
+    if (!clean.startsWith('{')) return null;
+    try {
+      const parsed = JSON.parse(clean);
+      return Array.isArray(parsed?.[key]) ? parsed[key] : null;
+    } catch {
+      return null;
+    }
+  }
+
+  private isConditionComplete(c: FilterCondition): boolean {
+    if (!c.field || !c.operator) return false;
+    if (!this.operatorNeedsValue(c.operator)) return true;
+    if (c.operator === 'between') return !!(c.value || '').trim() && !!(c.value2 || '').trim();
+    return (c.value ?? '').toString().trim() !== '';
+  }
+
+  // Zendesk search uses its own names for a few fields (created_at -> created, type -> ticket_type ...)
+  private zendeskSearchToken(name: string): string {
+    const map: Record<string, string> = {
+      created_at: 'created', updated_at: 'updated', solved_at: 'solved', due_at: 'due_date', last_login_at: 'last_login'
+    };
+    const lower = (name || '').toLowerCase();
+    if (map[lower]) return map[lower];
+    if (lower === 'type' && (this.selectedSourceObject || '').toLowerCase().startsWith('ticket')) return 'ticket_type';
+    return name;
+  }
+
+  private isDateOnly(v: string): boolean {
+    return /^\d{4}-\d{2}-\d{2}$/.test((v || '').trim());
+  }
+
+  private hubspotDateMs(v: string, edge: 'start' | 'end'): string {
+    const d = (v || '').trim();
+    if (!this.isDateOnly(d)) return d;
+    return String(Date.parse(`${d}T${edge === 'start' ? '00:00:00.000' : '23:59:59.999'}Z`));
+  }
+
+  private zendeskSearchTerms(c: FilterCondition): string[] {
+    const tok = this.zendeskSearchToken(c.field);
+    const q = (v: string) => {
+      const s = (v || '').toString().trim().replace(/"/g, '');
+      return /\s/.test(s) ? `"${s}"` : s;
+    };
+    switch (c.operator) {
+      case 'between': return [`${tok}>=${q(c.value)}`, `${tok}<=${q(c.value2)}`];
+      case '-:': return [`-${tok}:${q(c.value)}`];
+      case '*': return /\s/.test((c.value || '').trim()) ? [`${tok}:${q(c.value)}`] : [`${tok}:${q(c.value)}*`];
+      default: return [`${tok}${c.operator}${q(c.value)}`];
+    }
+  }
+
+  private hubspotFiltersFor(c: FilterCondition): any[] {
+    const kind = this.getFilterKind(c.field);
+    const p = c.field;
+    if (!this.operatorNeedsValue(c.operator)) return [{ propertyName: p, operator: c.operator }];
+    if (c.operator === 'IN' || c.operator === 'NOT_IN') {
+      return [{ propertyName: p, operator: c.operator, values: c.value.split(',').map((x) => x.trim()).filter((x) => x !== '') }];
+    }
+    if (kind === 'date') {
+      const v = c.value.trim();
+      switch (c.operator) {
+        case 'between':
+          return [
+            { propertyName: p, operator: 'GTE', value: this.hubspotDateMs(v, 'start') },
+            { propertyName: p, operator: 'LTE', value: this.hubspotDateMs(c.value2, 'end') }
+          ];
+        case 'EQ':
+          return [
+            { propertyName: p, operator: 'GTE', value: this.hubspotDateMs(v, 'start') },
+            { propertyName: p, operator: 'LTE', value: this.hubspotDateMs(v, 'end') }
+          ];
+        case 'GT': case 'LTE':
+          return [{ propertyName: p, operator: c.operator, value: this.hubspotDateMs(v, 'end') }];
+        default:
+          return [{ propertyName: p, operator: c.operator, value: this.hubspotDateMs(v, 'start') }];
+      }
+    }
+    if (c.operator === 'between') {
+      return [
+        { propertyName: p, operator: 'GTE', value: c.value.trim() },
+        { propertyName: p, operator: 'LTE', value: c.value2.trim() }
+      ];
+    }
+    return [{ propertyName: p, operator: c.operator, value: c.value.trim() }];
+  }
+
+  private zendeskCustomClause(c: FilterCondition): any {
+    const plain = ['name', 'external_id', 'created_at', 'updated_at'];
+    const key = plain.includes(c.field) || c.field.startsWith('custom_object_fields.') ? c.field : `custom_object_fields.${c.field}`;
+    const kind = this.getFilterKind(c.field);
+    const meta = this.filterBaseFields.find((f) => f.name === c.field);
+    const dateTime = (meta?.type || '').toLowerCase().includes('time') || /_at$/.test(c.field);
+    const conv = (v: string, edge: 'start' | 'end'): any => {
+      const raw = (v || '').toString().trim();
+      if (kind === 'number' && raw !== '' && !isNaN(Number(raw))) return Number(raw);
+      if (kind === 'boolean') return raw === 'true';
+      if (kind === 'date' && dateTime && this.isDateOnly(raw)) return `${raw}T${edge === 'start' ? '00:00:00' : '23:59:59'}Z`;
+      return raw;
+    };
+    if (c.operator === 'between' || (c.operator === '$eq' && kind === 'date' && dateTime)) {
+      const to = c.operator === 'between' ? c.value2 : c.value;
+      return { $and: [{ [key]: { $gte: conv(c.value, 'start') } }, { [key]: { $lte: conv(to, 'end') } }] };
+    }
+    const edge = c.operator === '$gt' || c.operator === '$lte' ? 'end' : 'start';
+    return { [key]: { [c.operator]: conv(c.value, edge) } };
+  }
+
+  get filterHelperPreview(): string {
+    const mode = this.filterHelperMode;
+    const conds = this.filterConditions.filter((c) => this.isConditionComplete(c));
+    if (!mode || conds.length === 0) return '';
+
+    if (mode === 'zendesk-search') {
+      let singular = (this.selectedSourceObject || '').toLowerCase();
+      if (singular.endsWith('s') && singular !== 'macros') singular = singular.slice(0, -1);
+      return [`type:${singular}`, ...conds.flatMap((c) => this.zendeskSearchTerms(c))].join(' ');
+    }
+
+    if (mode === 'zendesk-custom') {
+      const out: any = {};
+      const fields = this.getExistingQueryArray('fields');
+      if (fields) out.fields = fields;
+      out.filter = { [this.filterHelperJoin === 'OR' ? '$or' : '$and']: conds.map((c) => this.zendeskCustomClause(c)) };
+      return JSON.stringify(out, null, 2);
+    }
+
+    const out: any = {};
+    const props = this.getExistingQueryArray('properties');
+    if (props) out.properties = props;
+    out.filterGroups = this.filterHelperJoin === 'OR'
+      ? conds.map((c) => ({ filters: this.hubspotFiltersFor(c) }))
+      : [{ filters: conds.flatMap((c) => this.hubspotFiltersFor(c)) }];
+    return JSON.stringify(out, null, 2);
+  }
+
+  useFilterHelperQuery(): void {
+    if (this.isFilterHelperOverLimit) return;
+    const q = this.filterHelperPreview;
+    if (!q) {
+      this.toastr.info('Add at least one condition with a value first.', 'Filter helper');
+      return;
+    }
+    this.customQuery = q;
+    this.onQueryEdited();
+    this.monacoEditorInstance?.setValue(q);
+    this.filterHelperApplied = true;
+    this.isFilterHelperOpen = false;
+    this.toastr.success('Filter added to the editor. Click the Apply button to fetch the records.', 'Filter ready');
+  }
+
   buildDefaultQuery(entityName: string) {
     const crm = this.sourceCrmId.toLowerCase();
+    this.resetFilterHelper();
     this.isDefaultQuery = true;
 
     if (crm === 'zendesk') {
@@ -1728,9 +2596,9 @@ onReviewPanelDragEnd(): void {
 
     const requiredFields = this.targetFields.filter((f) => f.isRequired || f.required).map((f) => f.name);
 
-    const mappedFields = this.mappings.filter((m) => m.targetField !== '').map((m) => m.targetField);
+    const mappedFields = new Set(this.mappings.filter((m) => m.targetField !== '').map((m) => m.targetField));
 
-    return requiredFields.filter((reqField) => !mappedFields.includes(reqField));
+    return requiredFields.filter((reqField) => !mappedFields.has(reqField));
   }
 
   isFieldWritable(field: FieldMeta | undefined | null, mode: string = this.operationMode): boolean {
@@ -1755,7 +2623,7 @@ onReviewPanelDragEnd(): void {
 
     this.mappings.forEach((m) => {
       if (!m.targetField || seen.has(m.targetField)) return;
-      const fieldMeta = this.targetFields.find((f) => f.name === m.targetField);
+      const fieldMeta = this.targetFieldMap.get(m.targetField);
       if (fieldMeta && !this.isFieldWritable(fieldMeta)) {
         seen.add(m.targetField);
         violations.push({ targetField: m.targetField, label: fieldMeta.label });
@@ -1878,7 +2746,7 @@ onReviewPanelDragEnd(): void {
     let filtered = this.targetFields.filter(
       (t) =>
         !claimedByOtherRows.has(t.name) &&
-        !this.isSystemManagedField(t.name) &&
+        !this.isSystemManagedField(t.name, this.targetCrmId) &&
         this.isFieldWritable(t)
     );
 
@@ -2065,6 +2933,7 @@ onReviewPanelDragEnd(): void {
 
     this.selectedSourceObject = entityName;
     this.isSourceDropdownOpen = false;
+    this.scopeSuggestions = [];
 
     this.buildDefaultQuery(entityName);
     this.loadSourceObjectCount(entityName);
@@ -2085,7 +2954,7 @@ onReviewPanelDragEnd(): void {
   private resetMigrationTimeFilter(): void {
     this.migrationTimeFilter.startDate = '';
     this.migrationTimeFilter.endDate = '';
-    this.migrationTimeFilter.field = this.timeFilterFieldOptions[0]?.value || '';
+    this.migrationTimeFilter.field = this.timeFilterFieldOptions[0]?.value || ''; this.syncTimeFilterField();
     this.activeQuickRangePreset = null;
     this.dateRangeError = null;
     this.isMigrationFilterOpen = false;
@@ -2217,15 +3086,13 @@ onReviewPanelDragEnd(): void {
     }
   }
 
-  scrollToBottom() {
+  scrollToBottom(revealTerminal = false) {
     const logContainer = document.querySelector('.bg-dark.overflow-auto, .bg-light.overflow-auto, .shadow-inner');
     if (logContainer) {
       logContainer.scrollTop = logContainer.scrollHeight;
     }
-
-    const terminalCard = document.getElementById('execution-terminal');
-    if (terminalCard) {
-      terminalCard.scrollIntoView({ behavior: 'smooth', block: 'end' });
+    if (revealTerminal) {
+      document.getElementById('execution-terminal')?.scrollIntoView({ behavior: 'smooth', block: 'end' });
     }
   }
 
@@ -2266,6 +3133,7 @@ onReviewPanelDragEnd(): void {
 
     const payload = {
       crmId: this.sourceCrmId,
+      targetCrmId: this.targetCrmId,
       objectName: this.selectedSourceObject,
       query: safeQuery,
       headers: this.previewHeaders,
@@ -2319,13 +3187,14 @@ onReviewPanelDragEnd(): void {
       this.selectedSourceObjectCount = null;
       return;
     }
-
+    this.selectedSourceCountApproximate = false;
     this.isSourceCountLoading = true;
     this.cdr.detectChanges();
 
     try {
       const params = new URLSearchParams({ role: 'source' });
       if (query) params.set('query', query);
+      if (/\{\{\s*MIGRATED\s*:/i.test(query) && this.targetCrmId) params.set('targetCrmId', this.targetCrmId);
       if (timeFilter && timeFilter.startDate) {
         params.set('timeFilter', JSON.stringify(timeFilter));
       }
@@ -2346,6 +3215,7 @@ onReviewPanelDragEnd(): void {
 
       const data = await response.json();
       this.selectedSourceObjectCount = typeof data.count === 'number' ? data.count : null;
+      this.selectedSourceCountApproximate = !!data.approximate;
     } catch (error) {
       console.error('Object Count Error:', error);
       this.selectedSourceObjectCount = null;
@@ -2378,123 +3248,67 @@ onReviewPanelDragEnd(): void {
   }
 
   validateQuery(): boolean {
-    this.queryError = null;
+  this.queryError = null;
 
-    if (this.monacoEditorInstance) {
-      monaco.editor.setModelMarkers(this.monacoEditorInstance.getModel(), 'sql-validation', []);
-    }
+  const model = this.monacoEditorInstance?.getModel();
+  if (model) {
+    monaco.editor.setModelMarkers(model, 'sql-validation', []);
+  }
 
-    if (!this.customQuery) return true;
+  if (!this.customQuery) return true;
 
-    const queryLower = this.customQuery.trim().toLowerCase();
-    const crm = this.sourceCrmId.toLowerCase();
+  const queryLower = this.customQuery.trim().toLowerCase();
+  const crm = this.sourceCrmId.toLowerCase();
 
+  const applySquiggle = (errorMsg: string, offendingText: string, offset?: number): boolean => {
+    this.queryError = errorMsg;
 
-    const applySquiggle = (errorMsg: string, offendingText: string): boolean => {
-      this.queryError = errorMsg;
+    const editorModel = this.monacoEditorInstance?.getModel();
+    if (!editorModel) return false;
 
-      if (this.monacoEditorInstance && offendingText) {
-        const model = this.monacoEditorInstance.getModel();
-        const fullText = model.getValue().toLowerCase();
+    const fullText: string = editorModel.getValue();
+    const idx =
+      offset !== undefined
+        ? offset
+        : offendingText
+          ? fullText.toLowerCase().indexOf(offendingText.toLowerCase())
+          : -1;
 
-        const startIndex = fullText.indexOf(offendingText.toLowerCase());
+    const start = idx >= 0 ? idx : 0;
+    const length = idx >= 0 && offendingText ? offendingText.length : fullText.length;
+    const startPos = editorModel.getPositionAt(start);
+    const endPos = editorModel.getPositionAt(start + length);
 
-        if (startIndex !== -1) {
-          const startPos = model.getPositionAt(startIndex);
-          const endPos = model.getPositionAt(startIndex + offendingText.length);
-
-          monaco.editor.setModelMarkers(model, 'sql-validation', [
-            {
-              startLineNumber: startPos.lineNumber,
-              startColumn: startPos.column,
-              endLineNumber: endPos.lineNumber,
-              endColumn: endPos.column,
-              message: errorMsg,
-              severity: monaco.MarkerSeverity.Error
-            }
-          ]);
-        }
+    monaco.editor.setModelMarkers(editorModel, 'sql-validation', [
+      {
+        startLineNumber: startPos.lineNumber,
+        startColumn: startPos.column,
+        endLineNumber: endPos.lineNumber,
+        endColumn: endPos.column,
+        message: errorMsg,
+        severity: monaco.MarkerSeverity.Error
       }
-      return false;
-    };
+    ]);
+    return false;
+  };
 
-    // ==========================================
-    // ZENDESK STRICT TOKEN VALIDATION
-    // ==========================================
-    if (crm === 'zendesk') {
-      const isStandard = this.isStandardZendeskObject(this.selectedSourceObject);
+  // ==========================================
+  // ZENDESK
+  // ==========================================
+  if (crm === 'zendesk') {
+    const isStandard = this.isStandardZendeskObject(this.selectedSourceObject);
 
-      if (!isStandard) {
-        // --- CUSTOM OBJECT VALIDATION ---
-        const cleanJsonText = this.customQuery.replace(/\/\*[\s\S]*?\*\//g, '').trim();
-
-        if (cleanJsonText === '') return true;
-
-        // 2. Must be JSON
-        if (!cleanJsonText.startsWith('{')) {
-          return applySquiggle('Zendesk Custom Objects require a valid JSON filter block.', this.customQuery.trim().split(' ')[0] || ' ');
-        }
-        // 3. Must be VALID JSON syntax
-        try {
-          JSON.parse(cleanJsonText);
-        } catch (e) {
-          return applySquiggle('Invalid JSON Syntax. Please check your brackets, keys, and trailing commas.', '{');
-        }
-        return true;
-      }
-
-      // --- STANDARD OBJECT VALIDATION (Text Search) ---
-      if (queryLower.startsWith('select ') || queryLower.includes(' from ')) {
-        return applySquiggle("Zendesk doesn't support SQL. Format: type:ticket status<solved", 'select');
-      } else if (queryLower.includes(',')) {
-        return applySquiggle('Do not use commas. Format: status:open tags:urgent', ',');
-      } else if (queryLower.includes(' = ')) {
-        return applySquiggle('Use colons for exact matches. Format: status:open', '=');
-      }
-
-      const tokens = queryLower.split(/\s+/);
-      const zendeskSystemFields = [
-        'type',
-        'tags',
-        'status',
-        'priority',
-        'group_id',
-        'assignee_id',
-        'requester_id',
-        'submitter_id',
-        'organization_id',
-        'created',
-        'updated',
-        'order_by',
-        'sort'
-      ];
-
-      for (const token of tokens) {
-        const match = token.match(/^(-)?([a-zA-Z0-9_]+)[:<>](.*)$/);
-        if (match) {
-          const fieldName = match[2];
-          if (!zendeskSystemFields.includes(fieldName)) {
-            const schemaField = this.sourceFields.find((f) => f.name.toLowerCase() === fieldName);
-            if (!schemaField) {
-              return applySquiggle(`Invalid Zendesk Field: '${fieldName}' does not exist.`, fieldName);
-            }
-          }
-        } else if (token.length > 0 && !token.includes('*') && !token.includes('-')) {
-          return applySquiggle(`Invalid Syntax: '${token}' is not formatted correctly.`, token);
-        }
-      }
-    }
-
-    // ==========================================
-    // HUBSPOT JSON VALIDATION
-    // ==========================================
-    else if (crm === 'hubspot') {
+    if (!isStandard) {
+      // --- CUSTOM OBJECT VALIDATION ---
       const cleanJsonText = this.customQuery.replace(/\/\*[\s\S]*?\*\//g, '').trim();
 
-      if (cleanJsonText === '') return true; // Blank is fine (fetches all)
+      if (cleanJsonText === '') return true;
 
       if (!cleanJsonText.startsWith('{')) {
-        return applySquiggle('HubSpot filters require a valid JSON block.', this.customQuery.trim().split(' ')[0] || ' ');
+        return applySquiggle(
+          'Zendesk Custom Objects require a valid JSON filter block.',
+          this.customQuery.trim().split(' ')[0] || ' '
+        );
       }
       try {
         JSON.parse(cleanJsonText);
@@ -2504,98 +3318,197 @@ onReviewPanelDragEnd(): void {
       return true;
     }
 
-    // ==========================================
-    //  SALESFORCE & ZOHO SQL VALIDATION
-    // ==========================================
-    else if (crm === 'salesforce' || crm === 'zoho') {
-      // Multi-line pasted queries ("SELECT\n Id,\n Name\nFROM Account") must validate like single-line ones.
-      const sqlLower = this.normalizeSql(this.customQuery).toLowerCase();
+    // --- STANDARD OBJECT VALIDATION (Text Search) ---
+    const raw = this.customQuery;
+    const masked = this.maskQuotedStrings(raw);
 
-      if (this.customQuery.replace(/'(?:[^'\\]|\\.)*'/g, "''").includes('"')) {
-        return applySquiggle('Salesforce strictly requires single quotes (\') for text values. Do not use double quotes (").', '"');
-      }
+    if (masked.includes('"')) {
+      return applySquiggle('Unterminated quote. Close the phrase with a matching ".', '"', masked.indexOf('"'));
+    }
 
-      if (!this.allowOrderBy && /\border by\b/.test(sqlLower)) {
-        return applySquiggle('Do not use ORDER BY.', 'order by');
-      } else if (sqlLower.endsWith(';')) {
-        return applySquiggle('Do not end your query with a semicolon (;).', ';');
-      }
+    const sqlMatch = /^\s*select\b|\sfrom\s/i.exec(masked);
+    if (sqlMatch) {
+      const word = sqlMatch[0].trim();
+      return applySquiggle(
+        "Zendesk doesn't support SQL. Format: type:ticket status<solved",
+        word,
+        sqlMatch.index + sqlMatch[0].indexOf(word)
+      );
+    }
 
-      const hasSelect = sqlLower.startsWith('select ');
-      const hasWhere = sqlLower.includes(' where ');
-      let conditionPart = '';
+    const commaIdx = masked.indexOf(',');
+    if (commaIdx !== -1) {
+      return applySquiggle('Do not use commas. Format: status:open tags:urgent', ',', commaIdx);
+    }
 
-      if (hasSelect) {
-        if (hasWhere) {
-          conditionPart = sqlLower.split(' where ')[1];
-        }
-      } else {
-        conditionPart = sqlLower;
-      }
+    const eqMatch = /\s(=)\s/.exec(masked);
+    if (eqMatch) {
+      return applySquiggle('Use colons for exact matches. Format: status:open', '=', eqMatch.index + 1);
+    }
 
-      if (conditionPart.trim() !== '') {
-        const hasOperator =
-          /(=|<|>)/.test(conditionPart) ||
-          /\b(like|in|includes|excludes|between|starts\s+with|ends\s+with|contains)\b/.test(conditionPart) ||
-          /\bis\s+(not\s+)?null\b/.test(conditionPart) ||
-          conditionPart.includes(' is ');
+    const zendeskSystemFields = [
+      'type',
+      'tags',
+      'status',
+      'priority',
+      'group_id',
+      'assignee_id',
+      'requester_id',
+      'submitter_id',
+      'organization_id',
+      'created',
+      'updated',
+      'solved',
+      'due_date',
+      'ticket_type',
+      'last_login',
+      'order_by',
+      'sort'
+    ];
 
-        if (!hasOperator) {
+    const tokenRegex = /\S+/g;
+    let tokenMatch: RegExpExecArray | null;
+
+    while ((tokenMatch = tokenRegex.exec(masked)) !== null) {
+      const token = tokenMatch[0];
+      const start = tokenMatch.index;
+
+      if (raw[start] === '"' || (raw[start] === '-' && raw[start + 1] === '"')) continue;
+
+      const fieldMatch = token.match(/^(-)?([a-zA-Z0-9_]+)[:<>]/);
+      if (fieldMatch) {
+        const fieldName = fieldMatch[2].toLowerCase();
+        if (
+          !zendeskSystemFields.includes(fieldName) &&
+          !this.sourceFields.some((f) => f.name.toLowerCase() === fieldName)
+        ) {
           return applySquiggle(
-            'Invalid Syntax: Missing SQL operators (e.g., =, <, >, LIKE, IN, BETWEEN).',
-            conditionPart.trim().split(' ')[0]
+            `Invalid Zendesk Field: '${fieldMatch[2]}' does not exist.`,
+            fieldMatch[2],
+            start + (fieldMatch[1] ? 1 : 0)
           );
         }
+      } else if (!token.includes('*') && !token.includes('-')) {
+        return applySquiggle(
+          `Invalid Syntax: '${raw.substr(start, token.length)}' is not formatted correctly.`,
+          token,
+          start
+        );
       }
+    }
+  }
 
-      if (hasSelect) {
-        const objPart = this.getTopLevelFromObject(sqlLower);
-        if (objPart && objPart.toLowerCase() !== this.selectedSourceObject.toLowerCase()) {
-          return applySquiggle(
-            `Object Mismatch: You selected '${this.selectedSourceObject}', but your query says FROM '${objPart}'.`,
-            objPart
-          );
-        }
+  // ==========================================
+  // HUBSPOT JSON VALIDATION
+  // ==========================================
+  else if (crm === 'hubspot') {
+    const cleanJsonText = this.customQuery.replace(/\/\*[\s\S]*?\*\//g, '').trim();
+
+    if (cleanJsonText === '') return true;
+
+    if (!cleanJsonText.startsWith('{')) {
+      return applySquiggle('HubSpot filters require a valid JSON block.', this.customQuery.trim().split(' ')[0] || ' ');
+    }
+    try {
+      JSON.parse(cleanJsonText);
+    } catch (e) {
+      return applySquiggle('Invalid JSON Syntax. Please check your brackets, keys, and trailing commas.', '{');
+    }
+    return true;
+  }
+
+  // ==========================================
+  // SALESFORCE & ZOHO SQL VALIDATION
+  // ==========================================
+  else if (crm === 'salesforce' || crm === 'zoho') {
+    const sqlLower = this.normalizeSql(this.customQuery).toLowerCase();
+
+    if (this.customQuery.replace(/'(?:[^'\\]|\\.)*'/g, "''").includes('"')) {
+      return applySquiggle('Salesforce strictly requires single quotes (\') for text values. Do not use double quotes (").', '"');
+    }
+
+    if (!this.allowOrderBy && /\border by\b/.test(sqlLower)) {
+      return applySquiggle('Do not use ORDER BY.', 'order by');
+    } else if (sqlLower.endsWith(';')) {
+      return applySquiggle('Do not end your query with a semicolon (;).', ';');
+    }
+
+    const hasSelect = sqlLower.startsWith('select ');
+    const hasWhere = sqlLower.includes(' where ');
+    let conditionPart = '';
+
+    if (hasSelect) {
+      if (hasWhere) {
+        conditionPart = sqlLower.split(' where ')[1];
       }
+    } else {
+      conditionPart = sqlLower;
+    }
 
-      const sqlRegex = /\b([a-zA-Z0-9_]+(?:\.[a-zA-Z0-9_]+)*)(?:\s*(?:<>|!=|<=|>=|=|<|>)|\s+(?:like|is(?:\s+not)?))\s*('(?:[^'\\]|\\.)*'|[^\s()',]+)/gi;
-      const reservedWords = new Set(['select', 'from', 'where', 'and', 'or', 'null', 'is', 'like', 'not']);
-      const numericTypes = new Set(['number', 'currency', 'double', 'int', 'integer', 'percent', 'long', 'bigint', 'decimal', 'float']);
+    if (conditionPart.trim() !== '') {
+      const hasOperator =
+        /(=|<|>)/.test(conditionPart) ||
+        /\b(like|in|includes|excludes|between|starts\s+with|ends\s+with|contains)\b/.test(conditionPart) ||
+        /\bis\s+(not\s+)?null\b/.test(conditionPart) ||
+        conditionPart.includes(' is ');
 
-      // Skip until describe metadata has loaded, otherwise every field would be flagged invalid.
-      if (this.allSourceFields.length > 0) {
-        let match: RegExpExecArray | null;
-
-        while ((match = sqlRegex.exec(this.customQuery)) !== null) {
-          const rawPath = match[1];
-          if (reservedWords.has(rawPath.toLowerCase())) continue;
-
-          if (rawPath.includes('.')) continue;
-
-          const schemaField = this.allSourceFields.find((f) => f.name.toLowerCase() === rawPath.toLowerCase());
-
-          if (!schemaField) {
-            return applySquiggle(`Invalid Field: '${rawPath}' does not exist on ${this.selectedSourceObject}.`, rawPath);
-          }
-
-          const val = match[2].replace(/^'|'$/g, '').trim();
-          const type = schemaField.type?.toLowerCase() || 'string';
-
-          if (val.includes('*') || val.includes('%') || val.toLowerCase() === 'null') continue;
-
-          if (numericTypes.has(type) && isNaN(Number(val))) {
-            return applySquiggle(`Type Mismatch: '${rawPath}' is a Number, but you entered text ('${val}').`, match[2]);
-          }
-
-          if (type === 'boolean' && !['true', 'false', '1', '0'].includes(val.toLowerCase())) {
-            return applySquiggle(`Type Mismatch: '${rawPath}' is a Boolean. You entered '${val}'.`, match[2]);
-          }
-        }
+      if (!hasOperator) {
+        return applySquiggle(
+          'Invalid Syntax: Missing SQL operators (e.g., =, <, >, LIKE, IN, BETWEEN).',
+          conditionPart.trim().split(' ')[0]
+        );
       }
     }
 
-    return this.queryError === null;
+    if (hasSelect) {
+      const objPart = this.getTopLevelFromObject(sqlLower);
+      if (objPart && objPart.toLowerCase() !== this.selectedSourceObject.toLowerCase()) {
+        return applySquiggle(
+          `Object Mismatch: You selected '${this.selectedSourceObject}', but your query says FROM '${objPart}'.`,
+          objPart
+        );
+      }
+    }
+
+    const sqlRegex =
+      /\b([a-zA-Z0-9_]+(?:\.[a-zA-Z0-9_]+)*)(?:\s*(?:<>|!=|<=|>=|=|<|>)|\s+(?:like|is(?:\s+not)?))\s*('(?:[^'\\]|\\.)*'|[^\s()',]+)/gi;
+    const reservedWords = new Set(['select', 'from', 'where', 'and', 'or', 'null', 'is', 'like', 'not']);
+    const numericTypes = new Set([
+      'number', 'currency', 'double', 'int', 'integer', 'percent', 'long', 'bigint', 'decimal', 'float'
+    ]);
+
+    if (this.allSourceFields.length > 0) {
+      let match: RegExpExecArray | null;
+
+      while ((match = sqlRegex.exec(this.customQuery)) !== null) {
+        const rawPath = match[1];
+        if (reservedWords.has(rawPath.toLowerCase())) continue;
+        if (rawPath.includes('.')) continue;
+
+        const schemaField = this.allSourceFields.find((f) => f.name.toLowerCase() === rawPath.toLowerCase());
+
+        if (!schemaField) {
+          return applySquiggle(`Invalid Field: '${rawPath}' does not exist on ${this.selectedSourceObject}.`, rawPath);
+        }
+
+        const val = match[2].replace(/^'|'$/g, '').trim();
+        const type = schemaField.type?.toLowerCase() || 'string';
+
+        if (val.includes('*') || val.includes('%') || val.toLowerCase() === 'null') continue;
+
+        if (numericTypes.has(type) && isNaN(Number(val))) {
+          return applySquiggle(`Type Mismatch: '${rawPath}' is a Number, but you entered text ('${val}').`, match[2]);
+        }
+
+        if (type === 'boolean' && !['true', 'false', '1', '0'].includes(val.toLowerCase())) {
+          return applySquiggle(`Type Mismatch: '${rawPath}' is a Boolean. You entered '${val}'.`, match[2]);
+        }
+      }
+    }
   }
+
+  return this.queryError === null;
+}
 
   loadHistoricalQuery(query: string) {
     this.customQuery = query;
@@ -2702,10 +3615,15 @@ onReviewPanelDragEnd(): void {
         next: ({ sourceData, targetData }) => {
           this.targetFields = this.normalizeFields(targetData.fields || []);
           this.allSourceFields = this.normalizeFields(sourceData.fields || []);
+          this.syncTimeFilterField();
           this.sourceFields = this.allSourceFields.filter(
-            (field: FieldMeta) => this.isSourceFieldWritable(field) && !this.isSystemManagedField(field.name)
+            (field: FieldMeta) => this.isSourceFieldWritable(field) && !this.isSystemManagedField(field.name, this.sourceCrmId)
           );
+          this.sourceFieldMap = new Map(this.sourceFields.map((f) => [f.name, f] as [string, FieldMeta]));
+          this.targetFieldMap = new Map(this.targetFields.map((f) => [f.name, f] as [string, FieldMeta]));
           this.prefetchParentFieldMetadata();
+
+          void this.loadMigratedParents();
 
           this.previewHeaders = sourceData.headers || [];
           this.previewRecords = sourceData.sampleRecords || [];
@@ -2744,6 +3662,8 @@ onReviewPanelDragEnd(): void {
           this.errorData = [];
           this.skippedData = [];
           this.isValidating = false;
+          this.validationError = null;
+          this.validationErrorSummary = [];
 
           this.updateMappedCount();
           this.isLoading = false;
@@ -2837,7 +3757,7 @@ onReviewPanelDragEnd(): void {
 
       this.targetFields.forEach((t) => {
         const tgtApiExact = t.name.toLowerCase();
-        if (this.isSystemManagedField(tgtApiExact)) return;
+        if (this.isSystemManagedField(tgtApiExact, this.targetCrmId)) return;
         if (claimedTargetFields.has(t.name)) return;
         const fieldIsWritable = this.isFieldWritable(t);
 
@@ -3071,6 +3991,8 @@ onReviewPanelDragEnd(): void {
     this.successData = [];
     this.errorData = [];
     this.skippedData = [];
+    this.validationError = null;
+    this.validationErrorSummary = [];
 
     this.toastr.info(
       'Your mapping changed since the last validation run -- validate again before running the migration.',
@@ -3114,6 +4036,7 @@ onReviewPanelDragEnd(): void {
     }
 
     this.mappedCount = this.mappings.filter((m) => m.targetField !== '').length;
+    this.rebuildErrorColumnCache();
     this.cdr.markForCheck();
   }
 
@@ -3276,67 +4199,30 @@ onReviewPanelDragEnd(): void {
 
 
     this.closeSocket(this.validationSocket);
+    this.resetValidationBuffer();
+    this.validationError = null;
+    this.validationErrorSummary = [];
+    this.terminalRevealed = false;
 
-    const ws = new WebSocket(`${environment.wsUrl}/ws/validate-stream`);
+    const ws = this.zone.runOutsideAngular(() => new WebSocket(`${environment.wsUrl}/ws/validate-stream`));
     this.validationSocket = ws;
 
-    ws.onopen = () => {
-      ws.send(JSON.stringify(payload));
-    };
-
-    ws.onmessage = (event) => {
-      this.zone.run(() => {
-        const data = JSON.parse(event.data);
-
-        if (isSocketAuthExpired(data)) {
-          this.handleSessionExpired(getSocketExpiredSides(data));
-          return;
-        }
-        if (data.log) {
-          this.logMessages.push(data.log);
-          if (this.logMessages.length > 50) this.logMessages.shift();
-        }
-
-        if (data.status) {
-          this.jobStatus = data.status;
-        }
-
-        if (data.fieldAccessErrors && data.fieldAccessErrors.length > 0) {
-          const fieldList = data.fieldAccessErrors.map((v: any) => v.label || v.field).join(', ');
-          this.toastr.error(
-            `The connected ${this.targetSystem} user doesn't have write access to: ${fieldList}. Remove them from the mapping and try again.`,
-            'No Field-Level Write Access'
-          );
-          this.isValidating = false;
-        }
-
-        if (data.stats) {
-          this.aggregateStats = data.stats;
-        }
-
-        if ((data.status === 'Validation Passed' || data.status === 'Validation Warning') && data.invalidRecords) {
-          this.validationResults.invalidRecords = data.invalidRecords;
-          if (data.sessionId) {
-            this.currentSessionId = data.sessionId;
-          }
-
-          if (data.invalidRecords.length >= 500) {
-            this.toastr.warning('Showing the first 500 errors to prevent browser lag.', 'Max Errors Reached');
-          }
-          this.isValidating = false;
-        }
-
-        this.cdr.detectChanges();
-        setTimeout(() => this.scrollToBottom(), 10);
-      });
-    };
+    ws.onopen = () => ws.send(JSON.stringify(payload));
+    ws.onmessage = (event: MessageEvent) => this.onValidationFrame(ws, event.data);
 
     ws.onerror = () => {
       this.zone.run(() => {
+        this.flushValidationUi();
         if (this.validationSocket === ws) this.validationSocket = null;
         this.logError(' WebSocket Error: Validation stream disconnected.');
         this.jobStatus = 'Validation Failed';
         this.isValidating = false;
+        if (!this.validationError) {
+          this.validationError = {
+            title: 'Validation stream disconnected',
+            detail: 'The connection to the validation engine failed. Check your network / server status and run validation again.'
+          };
+        }
         void this.notifySocketFailure('Validation stream');
         this.cdr.detectChanges();
       });
@@ -3345,14 +4231,140 @@ onReviewPanelDragEnd(): void {
     ws.onclose = (event: CloseEvent) => {
       if (!event.wasClean) void this.connectivity.reportFailure();
       this.zone.run(() => {
+        if (this.validationSocket && this.validationSocket !== ws) return; // superseded by a newer run
+        this.flushValidationUi();
         if (this.validationSocket === ws) this.validationSocket = null;
-        if (this.jobStatus !== 'Validation Passed' && this.jobStatus !== 'Validation Warning' && this.jobStatus !== 'Validation Failed') {
+        if (!ApiMappingComponent.VALIDATION_TERMINAL.includes(this.jobStatus)) {
           this.jobStatus = 'Disconnected';
+          if (this.isValidating && !this.validationError) this.validationError = this.describeSocketClose(event);
         }
         this.isValidating = false;
         this.cdr.detectChanges();
       });
     };
+  }
+
+  private emptyValidationBuffer(): ValidationFrameBuffer {
+    return { dirty: false, terminal: false, logs: [] };
+  }
+
+  private resetValidationBuffer(): void {
+    if (this.vFlushTimer) {
+      clearTimeout(this.vFlushTimer);
+      this.vFlushTimer = null;
+    }
+    this.vBuf = this.emptyValidationBuffer();
+  }
+
+  private onValidationFrame(ws: WebSocket, raw: unknown): void {
+    if (this.validationSocket !== ws || this.destroyed) return;
+
+    let data: any;
+    try {
+      data = JSON.parse(String(raw));
+    } catch {
+      this.vBuf.logs.push('Warning: received an unreadable frame from the validation engine.');
+      this.vBuf.dirty = true;
+      this.scheduleValidationFlush();
+      return;
+    }
+
+    if (isSocketAuthExpired(data)) {
+      this.zone.run(() => this.handleSessionExpired(getSocketExpiredSides(data)));
+      return;
+    }
+
+    const b = this.vBuf;
+    b.dirty = true;
+    if (data.log) b.logs.push(String(data.log));
+    if (data.status) b.status = data.status;
+    if (data.stats) b.stats = data.stats;
+    if (data.sessionId) b.sessionId = data.sessionId;
+    if (Array.isArray(data.fieldAccessErrors) && data.fieldAccessErrors.length) b.fieldAccessErrors = data.fieldAccessErrors;
+    if (Array.isArray(data.errorSummary)) b.errorSummary = data.errorSummary;
+
+    const isFinalStatus = ApiMappingComponent.VALIDATION_TERMINAL.includes(data.status);
+    if (isFinalStatus && Array.isArray(data.invalidRecords)) b.invalidRecords = data.invalidRecords;
+
+    const err = data.error ?? data.errorMessage;
+    if (err) {
+      b.error = {
+        title: data.errorCode ? `Validation error (${data.errorCode})` : 'Validation error',
+        detail: typeof err === 'string' ? err : err.message || JSON.stringify(err)
+      };
+    }
+
+    if (isFinalStatus || b.error || b.fieldAccessErrors) {
+      b.terminal = true;
+      this.flushValidationUi();
+    } else {
+      this.scheduleValidationFlush();
+    }
+  }
+
+  private scheduleValidationFlush(): void {
+    if (this.vFlushTimer) return;
+    this.vFlushTimer = setTimeout(() => {
+      this.vFlushTimer = null;
+      this.flushValidationUi();
+    }, ApiMappingComponent.UI_FLUSH_MS);
+  }
+
+  private flushValidationUi(): void {
+    if (this.vFlushTimer) {
+      clearTimeout(this.vFlushTimer);
+      this.vFlushTimer = null;
+    }
+    const b = this.vBuf;
+    if (!b.dirty) return;
+    this.vBuf = this.emptyValidationBuffer();
+
+    this.zone.run(() => {
+      if (this.destroyed) return;
+
+      this.appendLogs(b.logs);
+      if (b.status) this.jobStatus = b.status;
+      if (b.stats) this.aggregateStats = b.stats;
+      if (b.sessionId) this.currentSessionId = b.sessionId;
+
+      if (b.fieldAccessErrors?.length) {
+        const fieldList = b.fieldAccessErrors.map((v: any) => v.label || v.field).join(', ');
+        this.toastr.error(
+          `The connected ${this.targetSystem} user doesn't have write access to: ${fieldList}. Remove them from the mapping and try again.`,
+          'No Field-Level Write Access'
+        );
+      }
+
+      if (b.invalidRecords) {
+        this.indexInvalidRecords(b.invalidRecords, b.errorSummary);
+        if (!this.validationResults) this.validationResults = { invalidRecords: [] };
+        this.validationResults.invalidRecords = b.invalidRecords;
+        this.errorCurrentPage = 1;
+        this.rebuildErrorColumnCache();
+
+        if (b.invalidRecords.length >= 500 || this.aggregateStats.invalid > b.invalidRecords.length) {
+          this.toastr.warning(
+            `Showing the first ${b.invalidRecords.length.toLocaleString()} of ${this.aggregateStats.invalid.toLocaleString()} failing records to keep the browser responsive. Use "Download Full Error Report" for all of them.`,
+            'Errors Truncated'
+          );
+        }
+      }
+
+      if (b.error) {
+        this.validationError = b.error;
+      } else if (b.status === 'Validation Failed' && !b.invalidRecords?.length && !(this.aggregateStats.invalid > 0) && !this.validationError) {
+        const problem = [...b.logs].reverse().find((l) => /error|fail|exception|denied|invalid|limit|timeout/i.test(l));
+        this.validationError = { title: 'Validation failed', detail: problem || 'The engine reported a failure without details. Check the log below.' };
+      }
+
+      if (b.terminal) this.isValidating = false;
+
+      this.cdr.detectChanges();
+      if (b.logs.length) {
+        this.scrollToBottom(!this.terminalRevealed);
+        this.terminalRevealed = true;
+      }
+    });
   }
 
   applyMassUpdate(sourceField: string, value: string | undefined) {
@@ -3385,28 +4397,104 @@ onReviewPanelDragEnd(): void {
   }
 
   hasErrorsInColumn(sourceField: string): boolean {
-    if (!this.validationResults?.invalidRecords) return false;
-    const searchStr = `[${sourceField}:`;
-    return this.validationResults.invalidRecords.some((record: any) => record.errors.includes(searchStr));
-  }
-
-  get sortedErrorTableFields(): MappingRow[] {
-    const mapped = this.mappings.filter((m) => m.targetField);
-    return [...mapped].sort((a, b) => {
-      const aHasError = this.hasErrorsInColumn(a.sourceField) ? 0 : 1;
-      const bHasError = this.hasErrorsInColumn(b.sourceField) ? 0 : 1;
-      return aHasError - bHasError;
-    });
-  }
-
-  get errorColumnCount(): number {
-    return this.sortedErrorTableFields.filter((m) => this.hasErrorsInColumn(m.sourceField)).length;
+    return this.errorColumns.has(sourceField);
   }
 
   hasCellError(record: any, sourceField: string): boolean {
-    if (!record || !record.errors) return false;
-    const searchStr = `[${sourceField}:`;
-    return record.errors.includes(searchStr);
+    return !!record?._errorFields?.has(sourceField);
+  }
+
+  toggleCleanColumns(): void {
+    this.showCleanColumns = !this.showCleanColumns;
+    this.rebuildErrorColumnCache();
+  }
+
+  dismissValidationError(): void {
+    this.validationError = null;
+  }
+
+  private rebuildErrorColumnCache(): void {
+    const cols = new Set<string>();
+    for (const r of this.validationResults?.invalidRecords || []) {
+      r._errorFields?.forEach((f: string) => cols.add(f));
+    }
+    this.errorColumns = cols;
+
+    const mapped = this.mappings.filter((m) => m.targetField);
+    const withErr: MappingRow[] = [];
+    const clean: MappingRow[] = [];
+    for (const m of mapped) (cols.has(m.sourceField) ? withErr : clean).push(m);
+
+    this.sortedErrorTableFields = [...withErr, ...clean];
+    this.errorColumnCount = withErr.length;
+    this.visibleErrorColumns = this.showCleanColumns
+      ? this.sortedErrorTableFields
+      : withErr.length > 0
+        ? withErr
+        : clean.slice(0, 8);
+  }
+
+  private indexInvalidRecords(records: any[], serverSummary?: ErrorSummaryItem[]): void {
+    const groups = new Map<string, ErrorSummaryItem>();
+    const fieldRe = /\[([^\]:]+):/g;
+
+    for (const r of records) {
+      const text = Array.isArray(r.errors) ? r.errors.join(' | ') : String(r.errors ?? '');
+      r.errors = text;
+
+      const fields = new Set<string>();
+      fieldRe.lastIndex = 0;
+      let m: RegExpExecArray | null;
+      while ((m = fieldRe.exec(text)) !== null) fields.add(m[1].trim());
+      Object.defineProperty(r, '_errorFields', { value: fields, enumerable: false, writable: true, configurable: true });
+
+      if (!serverSummary) {
+        for (const seg of text.match(/\[[^\]]+\]/g) || [text]) {
+          const key = seg.replace(/'[^']*'/g, "'…'").replace(/\d+/g, '#');
+          const g = groups.get(key);
+          if (g) g.count++;
+          else groups.set(key, { message: seg, count: 1 });
+        }
+      }
+    }
+
+    this.errorSummaryIsSample = !serverSummary;
+    this.validationErrorSummary = (serverSummary || Array.from(groups.values()))
+      .sort((a, b) => b.count - a.count)
+      .slice(0, 15);
+  }
+
+  private describeSocketClose(event: CloseEvent): ValidationErrorInfo {
+    const code = event.code;
+    const reason = event.reason ? ` (${event.reason})` : '';
+    if (code === 1009) {
+      return { title: 'Validation result too large', detail: `The server sent a message bigger than the connection allows${reason}. Narrow the query/date filter, or ask the backend to cap the invalid-record payload.` };
+    }
+    if (code === 1006) {
+      return { title: 'Connection dropped during validation', detail: 'The stream ended without a final result (proxy idle timeout, server restart or network drop). Re-run validation; for very large sets use a date filter or LIMIT.' };
+    }
+    if (code === 1011) {
+      return { title: 'Validation engine error', detail: `The server hit an internal error while validating${reason}. Check the backend logs.` };
+    }
+    return { title: 'Validation stream closed early', detail: `Closed with code ${code}${reason} before a result arrived.` };
+  }
+
+  logClass(log: string): string {
+    const l = log.toLowerCase();
+    if (l.includes('error') || l.includes('fail')) return 'text-danger fw-bold';
+    if (l.includes('success') || l.includes('passed')) return 'text-success';
+    return 'text-muted';
+  }
+
+  logArrowClass(log: string): string {
+    return log.toLowerCase().includes('error') ? 'text-danger' : 'text-primary';
+  }
+
+  private appendLogs(lines: string[]): void {
+    if (!lines.length) return;
+    const merged = this.logMessages.concat(lines);
+    const max = ApiMappingComponent.MAX_LOG_LINES;
+    this.logMessages = merged.length > max ? merged.slice(merged.length - max) : merged;
   }
 
   markAsEdited(record: any, fieldName: string) {
@@ -3477,13 +4565,14 @@ onReviewPanelDragEnd(): void {
     });
   }
 
-  retryFailedRows(): void {
+  retryFailedRows(onlyQueued = false): void {
     if (!this.currentRunId || this.isGlobalLoading) return;
     this.isGlobalLoading = true;
     this.jobStatus = 'Running';
     this.logMessages = [];
     this.openMigrationSocket({
       mode: 'retry_failed',
+      onlyQueued,
       runId: this.currentRunId,
       authToken: localStorage.getItem('supabase_token') || ''
     });
@@ -3537,8 +4626,118 @@ onReviewPanelDragEnd(): void {
     return this.failureRows.filter((r) => r._dirty).length;
   }
 
+  private selectedFailed = new Set<string>();
+  selectAllMatching = false;
+  isRequeuing = false;
+
+  rowKey(row: any): string {
+    return `${row.jobIdx}:${row.rowIdx}`;
+  }
+
+  isRowSelected(row: any): boolean {
+    return this.selectAllMatching || this.selectedFailed.has(this.rowKey(row));
+  }
+
+  get selectedCount(): number {
+    return this.selectAllMatching ? this.failureTotal : this.selectedFailed.size;
+  }
+
+  get allPageSelected(): boolean {
+    return this.failureRows.length > 0 && this.failureRows.every((r) => this.isRowSelected(r));
+  }
+
+  get somePageSelected(): boolean {
+    return !this.allPageSelected && this.failureRows.some((r) => this.isRowSelected(r));
+  }
+
+  get canSelectAllMatching(): boolean {
+    return !this.selectAllMatching && this.allPageSelected && this.failureTotal > this.failureRows.length;
+  }
+
+  toggleRowSelection(row: any, checked: boolean): void {
+    if (this.selectAllMatching) {
+      if (checked) return;
+      // Un-ticking one row leaves "all matching" mode: keep the rest of this page selected.
+      this.selectAllMatching = false;
+      this.selectedFailed = new Set(this.failureRows.map((r) => this.rowKey(r)));
+    }
+    if (checked) this.selectedFailed.add(this.rowKey(row));
+    else this.selectedFailed.delete(this.rowKey(row));
+  }
+
+  togglePageSelection(checked: boolean): void {
+    if (!checked && this.selectAllMatching) {
+      this.clearSelection();
+      return;
+    }
+    for (const r of this.failureRows) {
+      if (checked) this.selectedFailed.add(this.rowKey(r));
+      else this.selectedFailed.delete(this.rowKey(r));
+    }
+  }
+
+  selectAllFiltered(): void {
+    this.selectAllMatching = true;
+  }
+
+  clearSelection(): void {
+    this.selectAllMatching = false;
+    this.selectedFailed = new Set<string>();
+  }
+
+  async requeueSelected(): Promise<void> {
+    if (!this.activeRun || !this.selectedCount || this.isRequeuing) return;
+    this.isRequeuing = true;
+    this.cdr.detectChanges();
+    try {
+      if (this.dirtyRowCount) await this.saveRunEdits(true); // corrected rows are re-queued by the save itself
+      const base = `/api/runs/${encodeURIComponent(this.activeRun.runId)}/records/requeue`;
+      let requeued = 0;
+      let unblocked = 0;
+      if (this.selectAllMatching) {
+        const res = await this.runApi(base, {
+          method: 'POST',
+          body: JSON.stringify({
+            allMatching: true,
+            jobIdx: this.failureJobIdx,
+            search: this.failureSearch.trim(),
+            errorKey: this.failureGroupKey
+          })
+        });
+        requeued = res.rowsRequeued || 0;
+        unblocked = res.rowsUnblocked || 0;
+      } else {
+        const rows = Array.from(this.selectedFailed, (k) => {
+          const [jobIdx, rowIdx] = k.split(':').map(Number);
+          return { jobIdx, rowIdx };
+        });
+        for (let i = 0; i < rows.length; i += 500) {
+          const res = await this.runApi(base, { method: 'POST', body: JSON.stringify({ rows: rows.slice(i, i + 500) }) });
+          requeued += res.rowsRequeued || 0;
+          unblocked += res.rowsUnblocked || 0;
+        }
+      }
+      this.clearSelection();
+      await this.refreshActiveRun();
+      if (requeued > 0) {
+        this.changeBanner = { title: 'Moved to Ready', rows: requeued, unblocked, kind: 'requeue' };
+      } else {
+        this.toastr.info('Those records are no longer failed, so nothing was moved.', 'Recovery');
+      }
+      await this.loadFailures(); // also reloads the queued list while the Ready tab is open
+      if (!this.failureRows.length && this.failurePage > 0) {
+        this.failurePage = Math.max(0, this.failurePageCount - 1);
+        await this.loadFailures();
+      }
+    } catch (e: any) {
+      this.toastr.error(e?.message || 'Could not move the selected records.', 'Recovery');
+    } finally {
+      this.isRequeuing = false;
+      this.cdr.detectChanges();
+    }
+  }
+
   recoveryView: 'cards' | 'table' = 'cards';
-  /** Collapses the progress/steps block so the failed-records list gets the space. */
   recoverySummaryCollapsed = false;
   bulkField = '';
   bulkValue = '';
@@ -3548,12 +4747,15 @@ onReviewPanelDragEnd(): void {
   queuedTotal = 0;
   queuedWaiting = 0;
   queuedEditedTotal = 0;
+  queuedDiscardableTotal = 0;
+  isDiscarding = false;
+  discardingKey: string | null = null;
   queuedPage = 0;
   queuedFilter: 'all' | 'edited' = 'all';
   isLoadingQueued = false;
   massPreview: { field: string; value: string; count: number; filter: string; errorKey: string; search: string } | null = null;
   isApplyingMass = false;
-  changeBanner: { title: string; rows: number; unblocked: number; field?: string; value?: string } | null = null;
+  changeBanner: { title: string; rows: number; unblocked: number; field?: string; value?: string; kind?: 'edit' | 'requeue' | 'discard' } | null = null;
 
   get queuedCount(): number {
     return this.activeRun?.counts?.pending || 0;
@@ -3581,18 +4783,30 @@ onReviewPanelDragEnd(): void {
     this.recoveryExpanded = !this.recoveryExpanded;
   }
 
+  recoverySwitchingTo: 'failed' | 'queued' | null = null;
+
+  get isRecoveryBusy(): boolean {
+    return this.isLoadingFailures || this.isLoadingQueued || this.recoverySwitchingTo !== null;
+  }
+
   async setRecoveryTab(tab: 'failed' | 'queued'): Promise<void> {
-    if (tab === this.recoveryTab) return;
-    if (tab === 'queued' && this.dirtyRowCount) await this.saveRunEdits(true);
-    this.recoveryTab = tab;
-    this.massPreview = null;
-    if (tab === 'queued') {
-      this.queuedPage = 0;
-      await this.loadQueued();
-    } else {
-      await this.loadFailures();
-    }
+    if (tab === this.recoveryTab || this.recoverySwitchingTo) return;
+    this.recoverySwitchingTo = tab;
     this.cdr.detectChanges();
+    try {
+      if (tab === 'queued' && this.dirtyRowCount) await this.saveRunEdits(true);
+      this.recoveryTab = tab;
+      this.massPreview = null;
+      if (tab === 'queued') {
+        this.queuedPage = 0;
+        await this.loadQueued();
+      } else {
+        await this.loadFailures();
+      }
+    } finally {
+      this.recoverySwitchingTo = null;
+      this.cdr.detectChanges();
+    }
   }
 
   showQueued(): void {
@@ -3631,6 +4845,7 @@ onReviewPanelDragEnd(): void {
       this.queuedTotal = res.total || 0;
       this.queuedWaiting = res.waitingTotal || 0;
       this.queuedEditedTotal = res.editedTotal || 0;
+      this.queuedDiscardableTotal = res.discardableTotal || 0;
     } catch (e: any) {
       this.toastr.error(e?.message || 'Could not load the queued records.', 'Recovery');
     } finally {
@@ -3643,6 +4858,61 @@ onReviewPanelDragEnd(): void {
     return this.columnsForJob(row.jobIdx)
       .slice(0, 4)
       .map((c: any) => ({ label: c.sourceField, value: this.formatCellValue(row.record?.[c.sourceField]) }));
+  }
+
+  discardConfirm: { all: boolean; row?: any; count: number } | null = null;
+
+  requestDiscard(row?: any): void {
+    if (!this.activeRun || this.isDiscarding || this.activeRun.status === 'running') return;
+    const count = row ? 1 : this.queuedDiscardableTotal;
+    if (!count) return;
+    this.discardConfirm = { all: !row, row, count };
+  }
+
+  cancelDiscard(): void {
+    if (!this.isDiscarding) this.discardConfirm = null;
+  }
+
+  async confirmDiscard(): Promise<void> {
+    const c = this.discardConfirm;
+    if (!c) return;
+    await this.discardQueued(c.all ? undefined : c.row);
+    this.discardConfirm = null;
+    this.cdr.detectChanges();
+  }
+
+  private async discardQueued(row?: any): Promise<void> {
+    if (!this.activeRun || this.isDiscarding || this.activeRun.status === 'running') return;
+    const all = !row;
+    if (!(all ? this.queuedDiscardableTotal : 1)) return;
+
+    this.isDiscarding = true;
+    this.discardingKey = all ? null : this.rowKey(row);
+    this.cdr.detectChanges();
+    try {
+      const body = all
+        ? { allMatching: true, jobIdx: this.failureJobIdx, search: this.failureSearch.trim(), editedOnly: this.queuedFilter === 'edited' }
+        : { rows: [{ jobIdx: row.jobIdx, rowIdx: row.rowIdx }] };
+      const res = await this.runApi(`/api/runs/${encodeURIComponent(this.activeRun.runId)}/records/discard`, {
+        method: 'POST',
+        body: JSON.stringify(body)
+      });
+      const n = res.rowsDiscarded || 0;
+      await this.refreshActiveRun();
+      if (n > 0) {
+        this.changeBanner = { title: 'Moved back to Failed', rows: n, unblocked: res.rowsReblocked || 0, kind: 'discard' };
+      } else {
+        this.toastr.info('Those records cannot be discarded (they were never failed), so they stay queued.', 'Recovery');
+      }
+      if (this.queuedPage > 0 && this.queuedTotal - n <= this.queuedPage * this.failurePageSize) this.queuedPage -= 1;
+      await this.loadFailures(); // reloads the Failed list and, while the Ready tab is open, the queued list too
+    } catch (e: any) {
+      this.toastr.error(e?.message || 'Could not discard the records.', 'Recovery');
+    } finally {
+      this.isDiscarding = false;
+      this.discardingKey = null;
+      this.cdr.detectChanges();
+    }
   }
 
   requestMassUpdate(field: string, value: string): void {
@@ -3681,7 +4951,6 @@ onReviewPanelDragEnd(): void {
     }
   }
 
-  /** % of all rows in the run that already succeeded (drives the progress ring). */
   get successPct(): number {
     const c = this.activeRun?.counts || {};
     const total = (c.success || 0) + (c.error || 0) + (c.skipped || 0) + (c.pending || 0);
@@ -3762,6 +5031,7 @@ onReviewPanelDragEnd(): void {
   }
 
   clearFailureFilter(): void {
+    this.clearSelection();
     this.massPreview = null;
     this.queuedPage = 0;
     this.failureSearch = '';
@@ -3851,10 +5121,26 @@ onReviewPanelDragEnd(): void {
     return this.recoverableRuns.some((r) => r.runId !== this.activeRun?.runId);
   }
 
-  /** Dropdown options: the recoverable runs, plus the open run if the server list does not contain it. */
   get recoverableOptions(): any[] {
     const list = this.recoverableRuns;
     return this.activeRun && !list.some((r) => r.runId === this.activeRun.runId) ? [this.activeRun, ...list] : list;
+  }
+
+  runKindLabel(r: any): string {
+    switch (r?.runKind) {
+      case 'retry': return `Retry #${r.retryRound || 1}`;
+      case 'restart': return 'Restart';
+      default: return 'Migration';
+    }
+  }
+
+  runOptionLabel(r: any): string {
+    const crm = (v: string) => (v ? v.charAt(0).toUpperCase() + v.slice(1) : '?');
+    const objects: string[] = (r?.jobTargets || []).filter(Boolean);
+    const objText = objects.length > 2 ? `${objects.slice(0, 2).join(', ')} +${objects.length - 2}` : objects.join(', ');
+    const route = r?.sourceCrm || r?.targetCrm ? `${crm(r.sourceCrm)} → ${crm(r.targetCrm)}` : '';
+    const who = r?.isMine ? 'you' : r?.startedBy?.name || 'another user';
+    return [this.runKindLabel(r), route, objText, r?.status, who, r?.runId].filter(Boolean).join(' · ');
   }
 
   async refreshRecoverableRuns(): Promise<void> {
@@ -3862,7 +5148,6 @@ onReviewPanelDragEnd(): void {
       const { runs } = await this.runApi('/api/runs/recoverable');
       this.recoverableRuns = runs || [];
     } catch {
-      // keep the previous list on a transient error
     } finally {
       this.cdr.detectChanges();
     }
@@ -3883,7 +5168,6 @@ onReviewPanelDragEnd(): void {
       this.pendingRecovery = candidate;
       this.openPendingRecovery();
     } catch {
-      // offline / server restarting: the next visit asks again
     } finally {
       this.cdr.detectChanges();
     }
@@ -3909,6 +5193,7 @@ onReviewPanelDragEnd(): void {
         this.runApi(`/api/runs/${encodeURIComponent(runId)}`),
         this.refreshRecoverableRuns()
       ]);
+      this.clearSelection();
       this.activeRun = detail;
       this.scheduleLockRefresh();
       this.runJobs = detail.jobColumns || [];
@@ -3947,7 +5232,6 @@ onReviewPanelDragEnd(): void {
     }
   }
 
-  /** The server no longer has this run (cleaned up, other folder, other account): stop offering Retry/Resume for it. */
   private handleStaleRun(runId?: string): void {
     this.forgetRun();
     if (!runId || this.currentRunId === runId) {
@@ -3956,6 +5240,7 @@ onReviewPanelDragEnd(): void {
       this.canRetryFailed = false;
     }
     this.activeRun = null;
+    this.clearSelection();
     this.showRecoveryPanel = false;
     this.recoverableRuns = this.recoverableRuns.filter((r) => r.runId !== runId);
     this.toastr.warning(
@@ -3980,7 +5265,6 @@ onReviewPanelDragEnd(): void {
       this.failureRows = (res.rows || []).map((r: any) => ({ ...r, _edited: {}, _orig: {}, _dirty: false, _info: this.explainError(r.error) }));
       this.failureTotal = res.total || 0;
       this.failureGroups = (res.groups || []).map((g: any) => ({ ...g, _info: this.explainError(g.message), _field: this.guessGroupField(g) }));
-      // The selected error group has no rows left (all fixed / re-queued): drop the filter instead of showing an empty list.
       if (this.failureGroupKey && this.failureTotal === 0 && !this.failureGroups.some((g) => g.key === this.failureGroupKey)) {
         this.failureGroupKey = '';
         this.isLoadingFailures = false;
@@ -4010,6 +5294,7 @@ onReviewPanelDragEnd(): void {
     this.failureSearch = value;
     clearTimeout(this.failureSearchTimer);
     this.failureSearchTimer = setTimeout(() => {
+      this.clearSelection();
       this.massPreview = null;
       this.queuedPage = 0;
       this.failurePage = 0;
@@ -4020,6 +5305,7 @@ onReviewPanelDragEnd(): void {
   async onFailureJobChange(value: string): Promise<void> {
     this.failureJobIdx = value === '' ? null : Number(value);
     this.failureGroupKey = '';
+    this.clearSelection();
     this.massPreview = null;
     this.queuedPage = 0;
     this.failurePage = 0;
@@ -4031,6 +5317,7 @@ onReviewPanelDragEnd(): void {
     this.queuedPage = 0;
     this.failureJobIdx = group.jobIdx;
     this.failureGroupKey = group.key;
+    this.clearSelection();
     this.failureSearch = '';
     this.failurePage = 0;
     void this.loadFailures();
@@ -4044,7 +5331,6 @@ onReviewPanelDragEnd(): void {
     await this.loadFailures();
   }
 
-  /** The CRM usually names the offending field in the error text: highlight those cells like the validation grid. */
   hasRunCellError(row: any, col: any): boolean {
     const text = String(row?.error || '').toLowerCase();
     if (!text) return false;
@@ -4115,14 +5401,14 @@ onReviewPanelDragEnd(): void {
     this.resumeMigration(includeFailed);
   }
 
-  async retryFromPanel(): Promise<void> {
+  async retryFromPanel(onlyQueued = false): Promise<void> {
     if (!this.activeRun) return;
     if (this.dirtyRowCount) await this.saveRunEdits(true);
     this.showRecoveryPanel = false;
     this.currentRunId = this.activeRun.runId;
-    this.globalLoadingText = 'Retrying failed records...';
-    this.globalLoadingSubText = 'Only failed and corrected records are re-sent.';
-    this.retryFailedRows();
+    this.globalLoadingText = 'Retrying records...';
+    this.globalLoadingSubText = onlyQueued ? 'Only the records marked ready to retry are re-sent.' : 'Only failed and corrected records are re-sent.';
+    this.retryFailedRows(onlyQueued);
   }
 
   async restartFromPanel(): Promise<void> {
@@ -4167,10 +5453,6 @@ onReviewPanelDragEnd(): void {
 
   private lockRefreshTimer: any = null;
 
-  /**
-   * After a backend crash the dead session's lock lapses on its own (~30s). Re-check the run when it does, so
-   * Resume appears without the user having to reload. A genuinely live run is re-checked the same way.
-   */
   private scheduleLockRefresh(): void {
     clearTimeout(this.lockRefreshTimer);
     const wait = this.activeRun?.lockRemainingSec || 0;
@@ -4186,7 +5468,6 @@ onReviewPanelDragEnd(): void {
     }
   }
 
-  /** True when the panel is closed but the current run still has something to resume / retry. */
   get canReopenRecovery(): boolean {
     return !this.showRecoveryPanel && !this.isGlobalLoading && !!this.currentRunId && (this.canResume || this.canRetryFailed);
   }
@@ -4200,7 +5481,6 @@ onReviewPanelDragEnd(): void {
     this.recoveryMinimized = false;
   }
 
-  /** Dismiss the panel. Unsaved cell edits are discarded, so ask first when there are any. */
   async cancelRecoveryPanel(): Promise<void> {
     const dirty = this.dirtyRowCount;
     if (dirty > 0) {
@@ -4223,7 +5503,6 @@ onReviewPanelDragEnd(): void {
     this.cdr.detectChanges();
   }
 
-  /** Always reloads from the server so counts and failed rows are current after a retry / resume. */
   async reopenRecoveryPanel(): Promise<void> {
     if (this.currentRunId) await this.openRunRecovery(this.currentRunId);
   }
@@ -4238,7 +5517,6 @@ onReviewPanelDragEnd(): void {
 
   positionRecoveryPanel(): void {
     this.recoveryExpanded = false;
-    // Match the CSS size (min(1280px, 96vw) x min(90vh, 860px)) so the panel starts centred and never off-screen.
     const w = Math.min(1280, window.innerWidth * 0.96);
     const h = Math.min(860, window.innerHeight * 0.9);
     this.recoveryLeft = Math.max(12, (window.innerWidth - w) / 2);
@@ -4253,10 +5531,10 @@ onReviewPanelDragEnd(): void {
     const rect = panelEl.getBoundingClientRect();
     this.recoveryDragOffset = { x: event.clientX - rect.left, y: event.clientY - rect.top };
     this.recoveryDragging = true;
+    this.beginDrag((e) => this.onRecoveryPanelDrag(e), () => (this.recoveryDragging = false));
     event.preventDefault();
   }
 
-  @HostListener('document:mousemove', ['$event'])
   onRecoveryPanelDrag(event: MouseEvent): void {
     if (!this.recoveryDragging) return;
     const margin = 60;
@@ -4264,9 +5542,26 @@ onReviewPanelDragEnd(): void {
     this.recoveryTop = Math.min(Math.max(event.clientY - this.recoveryDragOffset.y, 0), window.innerHeight - margin);
   }
 
-  @HostListener('document:mouseup')
-  onRecoveryPanelDragEnd(): void {
-    this.recoveryDragging = false;
+  private beginDrag(onMove: (e: MouseEvent) => void, onEnd: () => void): void {
+    this.zone.runOutsideAngular(() => {
+      let raf = 0;
+      const move = (e: MouseEvent) => {
+        if (raf) return;
+        raf = requestAnimationFrame(() => {
+          raf = 0;
+          if (this.destroyed) return;
+          onMove(e);
+          this.cdr.detectChanges();
+        });
+      };
+      const up = () => {
+        document.removeEventListener('mousemove', move);
+        document.removeEventListener('mouseup', up);
+        onEnd();
+      };
+      document.addEventListener('mousemove', move);
+      document.addEventListener('mouseup', up);
+    });
   }
 
   formatCellValue(val: any): string {
@@ -4275,42 +5570,54 @@ onReviewPanelDragEnd(): void {
     return String(val);
   }
 
-  downloadCSV(raw_data: any[], filename: string) {
+  private yieldToBrowser(): Promise<void> {
+    return new Promise((resolve) => setTimeout(resolve, 0));
+  }
+
+  async downloadCSV(raw_data: any[], filename: string): Promise<void> {
     if (!raw_data || raw_data.length === 0) return;
 
-    const data = raw_data.map((row) => this.flattenObject(row));
+    const CHUNK = 2000;
+    const big = raw_data.length > 5000;
+    if (big) this.toastr.info(`Preparing ${raw_data.length.toLocaleString()} rows...`, 'Download');
 
+    const flat: any[] = [];
     const headerSet = new Set<string>();
-    data.forEach((row) => Object.keys(row).forEach((key) => headerSet.add(key)));
+    for (let i = 0; i < raw_data.length; i += CHUNK) {
+      const end = Math.min(i + CHUNK, raw_data.length);
+      for (let j = i; j < end; j++) {
+        const row = this.flattenObject(raw_data[j]);
+        flat.push(row);
+        for (const k in row) headerSet.add(k);
+      }
+      if (big) await this.yieldToBrowser();
+    }
     const headers = Array.from(headerSet);
 
-    const csvRows = [];
-    csvRows.push(headers.join(','));
-
-    for (const row of data) {
-      const values = headers.map((header) => {
-        let val = row[header];
-
-        if (val !== null && typeof val === 'object') {
-          val = JSON.stringify(val);
-        }
-
-        const stringVal = String(val !== undefined && val !== null ? val : '');
-
-        if (/^\d{16,}$/.test(stringVal)) {
-          return `"\t${stringVal}"`;
-        }
-
-        const escaped = stringVal.replace(/"/g, '""');
-        return `"${escaped}"`;
-      });
-      csvRows.push(values.join(','));
+    const parts: string[] = [headers.join(',') + '\n'];
+    for (let i = 0; i < flat.length; i += CHUNK) {
+      const lines: string[] = [];
+      const end = Math.min(i + CHUNK, flat.length);
+      for (let j = i; j < end; j++) {
+        const row = flat[j];
+        lines.push(
+          headers
+            .map((header) => {
+              let val = row[header];
+              if (val !== null && typeof val === 'object') val = JSON.stringify(val);
+              const stringVal = String(val !== undefined && val !== null ? val : '');
+              if (/^\d{16,}$/.test(stringVal)) return `"\t${stringVal}"`;
+              return `"${stringVal.replace(/"/g, '""')}"`;
+            })
+            .join(',')
+        );
+      }
+      parts.push(lines.join('\n') + '\n');
+      if (big) await this.yieldToBrowser();
     }
 
-    const csvString = csvRows.join('\n');
-    const blob = new Blob([csvString], { type: 'text/csv' });
+    const blob = new Blob(parts, { type: 'text/csv' });
     const url = window.URL.createObjectURL(blob);
-
     const a = document.createElement('a');
     a.setAttribute('hidden', '');
     a.setAttribute('href', url);
@@ -4318,6 +5625,7 @@ onReviewPanelDragEnd(): void {
     document.body.appendChild(a);
     a.click();
     document.body.removeChild(a);
+    setTimeout(() => window.URL.revokeObjectURL(url), 10000);
   }
 
    runMigration() {
@@ -4495,9 +5803,11 @@ onReviewPanelDragEnd(): void {
     return;
   }
 
-  if (type === 'invalid' && this.validationResults?.invalidRecords) {
+  const inMemory: any[] = this.validationResults?.invalidRecords || [];
+  const truncated = this.aggregateStats.invalid > inMemory.length;
+  if (type === 'invalid' && inMemory.length > 0 && !truncated) {
     this.toastr.info(`Generating error audit report...`, 'Downloading');
-    this.downloadCSV(this.validationResults.invalidRecords, 'validation_errors.csv');
+    void this.downloadCSV(inMemory, 'validation_errors.csv');
     return;
   }
 
@@ -4519,7 +5829,17 @@ onReviewPanelDragEnd(): void {
       a.remove();
       window.URL.revokeObjectURL(objectUrl);
     },
-    error: () => this.toastr.error('Failed to download audit report.', 'Download Failed')
+    error: () => {
+      if (type === 'invalid' && inMemory.length > 0) {
+        this.toastr.warning(
+          `The full report is unavailable; exporting the ${inMemory.length.toLocaleString()} errors loaded in the grid instead.`,
+          'Partial Export'
+        );
+        void this.downloadCSV(inMemory, 'validation_errors_partial.csv');
+        return;
+      }
+      this.toastr.error('Failed to download audit report.', 'Download Failed');
+    }
   });
 }
 
@@ -4563,7 +5883,7 @@ onReviewPanelDragEnd(): void {
       targetCrm: this.targetCrmId.toLowerCase(),
       migrationTimeFilter: this.migrationTimeFilter,
       migrateAttachments: this.migrateAttachments,
-      migrateFiles: this.migrateFiles
+      migrateFiles: this.isSourceSingleFileType ? false : this.migrateFiles
     };
 
     this.http.post<FileMigrationBudgetPreview>(
@@ -4782,16 +6102,106 @@ onReviewPanelDragEnd(): void {
       .subscribe(() => this.resumeMigration());
   }
 
-  /** Confirmed outages are surfaced by the global toast/overlay; only request-specific failures are reported here. */
   private async notifySocketFailure(context: string): Promise<void> {
     const outage = await this.connectivity.reportFailure();
     if (outage) return;
     this.toastr.error(`${context} failed unexpectedly. Check the server logs and try again.`, 'Engine Error');
   }
 
+  private isLogOnlyFrame(d: any): boolean {
+    return (
+      !!d &&
+      typeof d.log === 'string' &&
+      !d.status &&
+      !d.errorCode &&
+      !d.mode &&
+      !d.fileMigrationJobResult &&
+      !d.fileMigrationBudget &&
+      !d.successData &&
+      !d.errorData &&
+      !d.skippedData &&
+      (!d.runId || d.runId === this.currentRunId) &&
+      !isSocketAuthExpired(d)
+    );
+  }
+
+  private drainMigrationLogs(): void {
+    if (this.migLogTimer) {
+      clearTimeout(this.migLogTimer);
+      this.migLogTimer = null;
+    }
+    if (!this.migLogBuf.length) return;
+    const lines = this.migLogBuf;
+    this.migLogBuf = [];
+    this.appendLogs(lines);
+  }
+
+  private scheduleMigrationLogFlush(): void {
+    if (this.migLogTimer) return;
+    this.migLogTimer = setTimeout(() => {
+      this.migLogTimer = null;
+      this.zone.run(() => {
+        if (this.destroyed) return;
+        this.drainMigrationLogs();
+        this.cdr.detectChanges();
+        const el = document.querySelector('#terminal-window');
+        if (el) el.scrollTop = el.scrollHeight;
+      });
+    }, ApiMappingComponent.UI_FLUSH_MS);
+  }
+
+  get migrationRecordProgressPercent(): number {
+    if (!this.migrationRecordProgress.total) return 0;
+    return Math.min(100, (this.migrationRecordProgress.processed / this.migrationRecordProgress.total) * 100);
+  }
+
+  formatMigrationElapsed(): string {
+    const hours = Math.floor(this.elapsedMigrationSeconds / 3600);
+    const minutes = Math.floor((this.elapsedMigrationSeconds % 3600) / 60);
+    const seconds = this.elapsedMigrationSeconds % 60;
+    return [hours, minutes, seconds].map((part) => String(part).padStart(2, '0')).join(':');
+  }
+
+  private startMigrationTimer(): void {
+    this.stopMigrationTimer();
+    this.migrationStartedAt = Date.now();
+    this.elapsedMigrationSeconds = 0;
+    this.migrationTimer = setInterval(() => {
+      this.elapsedMigrationSeconds = Math.floor((Date.now() - this.migrationStartedAt) / 1000);
+      this.cdr.detectChanges();
+    }, 1000);
+  }
+
+  private stopMigrationTimer(): void {
+    if (this.migrationTimer) {
+      clearInterval(this.migrationTimer);
+      this.migrationTimer = null;
+      this.elapsedMigrationSeconds = Math.floor((Date.now() - this.migrationStartedAt) / 1000);
+    }
+  }
+
+  private updateMigrationProgress(progress: any): void {
+    if (!Number.isInteger(progress?.processed) || !Number.isInteger(progress?.total)) return;
+    this.migrationProgressAvailable = true;
+    this.migrationRecordProgress = {
+      processed: Math.max(0, Math.min(progress.processed, progress.total)),
+      total: Math.max(0, progress.total)
+    };
+    this.cdr.detectChanges();
+  }
+
   private openMigrationSocket(payload: any): void {
     this.canResume = false;
     this.canRetryFailed = false;
+    this.isMigrationRunning = true;
+    this.migrationProgressAvailable = false;
+    if (!payload.mode) {
+      this.migrationRecordProgress = {
+        processed: 0,
+        total: this.selectedSourceObjectCount || 0
+      };
+    }
+    this.startMigrationTimer();
     void this.refreshRecoverableRuns();
     if (!payload.mode) {
       // a brand-new run: Resume / Retry must never target the previous one
@@ -4800,7 +6210,7 @@ onReviewPanelDragEnd(): void {
     }
     this.closeSocket(this.migrationSocket);
 
-    const ws = new WebSocket(`${environment.wsUrl}/ws/migrate`);
+    const ws = this.zone.runOutsideAngular(() => new WebSocket(`${environment.wsUrl}/ws/migrate`));
     this.migrationSocket = ws;
 
     ws.onopen = () => {
@@ -4808,8 +6218,29 @@ onReviewPanelDragEnd(): void {
     };
 
     ws.onmessage = (event) => {
+      let parsed: any;
+      try {
+        parsed = JSON.parse(event.data);
+      } catch {
+        this.migLogBuf.push('Warning: received an unreadable frame from the migration engine.');
+        this.scheduleMigrationLogFlush();
+        return;
+      }
+
+      if (this.isLogOnlyFrame(parsed)) {
+        this.migLogBuf.push(String(parsed.log));
+        this.scheduleMigrationLogFlush();
+        return;
+      }
+
+      if (parsed.progress) {
+        this.zone.run(() => this.updateMigrationProgress(parsed.progress));
+        return;
+      }
+
       this.zone.run(() => {
-        const data = JSON.parse(event.data);
+        this.drainMigrationLogs();
+        const data = parsed;
 
         if (isSocketAuthExpired(data)) {
           this.handleSessionExpired(getSocketExpiredSides(data));
@@ -4824,6 +6255,8 @@ onReviewPanelDragEnd(): void {
 
         if (data.status === 'Interrupted' || data.status === 'Cancelled') {
           this.isGlobalLoading = false;
+          this.isMigrationRunning = false;
+          this.stopMigrationTimer();
           this.canResume = data.status === 'Interrupted' && !!data.resumable;
           if (data.status === 'Cancelled') this.forgetRun();
           Swal.fire({
@@ -4836,7 +6269,7 @@ onReviewPanelDragEnd(): void {
         }
 
         if (data.log) {
-          this.logMessages = [...this.logMessages, data.log];
+          this.appendLogs([String(data.log)]);
         }
 
         if (data.errorCode === 'ORG_MISMATCH') {
@@ -4852,7 +6285,15 @@ onReviewPanelDragEnd(): void {
 
         if (data.status === 'Failed' && /Run not found/i.test(data.log || '')) {
           this.isGlobalLoading = false;
+          this.isMigrationRunning = false;
+          this.stopMigrationTimer();
           this.handleStaleRun(this.currentRunId || undefined);
+        }
+
+        if (data.status === 'Failed') {
+          this.isGlobalLoading = false;
+          this.isMigrationRunning = false;
+          this.stopMigrationTimer();
         }
 
         if (data.status === 'AwaitingFileMigrationApproval' && data.fileMigrationBudget) {
@@ -4881,6 +6322,8 @@ onReviewPanelDragEnd(): void {
 
           if (data.status === 'Finished') {
             this.isGlobalLoading = false;
+            this.isMigrationRunning = false;
+            this.stopMigrationTimer();
             const successCount = data.successData ? data.successData.length : 0;
             const errorCount = data.errorData ? data.errorData.length : 0;
             const skippedCount = data.skippedData ? data.skippedData.length : 0;
@@ -4953,7 +6396,6 @@ onReviewPanelDragEnd(): void {
         if (data.errorData) this.errorData = data.errorData;
         if (data.skippedData) this.skippedData = data.skippedData;
 
-        // Failed records / stop details open in the recovery panel (loaded from the server, paged)
         if (data.runId && data.status === 'Finished' && (data.errorData?.length || 0) > 0) {
           void this.openRunRecovery(data.runId);
         }
@@ -4971,8 +6413,11 @@ onReviewPanelDragEnd(): void {
 
     ws.onerror = () => {
       this.zone.run(() => {
+        this.drainMigrationLogs();
         if (this.migrationSocket === ws) this.migrationSocket = null;
         this.isGlobalLoading = false;
+        this.isMigrationRunning = false;
+        this.stopMigrationTimer();
         this.logMessages.push('FATAL: Connection to migration engine lost or refused.');
         this.jobStatus = 'Failed';
         this.canResume = !!this.currentRunId;
@@ -4984,8 +6429,12 @@ onReviewPanelDragEnd(): void {
     ws.onclose = (event: CloseEvent) => {
       if (!event.wasClean) void this.connectivity.reportFailure();
       this.zone.run(() => {
+        if (this.migrationSocket && this.migrationSocket !== ws) return; // superseded by a newer run
+        this.drainMigrationLogs();
         if (this.migrationSocket === ws) this.migrationSocket = null;
         this.isGlobalLoading = false;
+        this.isMigrationRunning = false;
+        this.stopMigrationTimer();
         if (this.jobStatus === 'Running' || this.jobStatus === 'Initializing...') {
           this.jobStatus = 'Disconnected';
           this.canResume = !!this.currentRunId;

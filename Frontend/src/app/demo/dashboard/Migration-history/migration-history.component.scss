@@ -11,135 +11,6 @@
   letter-spacing: -0.01em;
 }
 
-.chart-card {
-  &:hover {
-    box-shadow: 0 0.5rem 1.25rem rgba(0, 0, 0, 0.08) !important;
-  }
-}
-
-// ==========================================
-// KPI CARDS
-// ==========================================
-.kpi-card {
-  transition: transform 0.15s ease, box-shadow 0.15s ease;
-
-  &:hover {
-    transform: translateY(-2px);
-    box-shadow: 0 0.5rem 1.25rem rgba(0, 0, 0, 0.08) !important;
-  }
-}
-
-.kpi-icon {
-  width: 36px;
-  height: 36px;
-  border-radius: 10px;
-  display: inline-flex;
-  align-items: center;
-  justify-content: center;
-  font-size: 1rem;
-}
-
-.kpi-label {
-  font-size: 0.7rem;
-  letter-spacing: 0.04em;
-}
-
-.kpi-value {
-  line-height: 1.2;
-}
-
-// ==========================================
-// CHARTS
-// ==========================================
-.chart-container {
-  position: relative;
-  width: 100%;
-  height: 260px;
-}
-
-.chart-container.chart-tall {
-  height: 320px;
-}
-
-.chart-container.chart-short {
-  height: 220px;
-}
-
-.chart-empty {
-  display: flex;
-  flex-direction: column;
-  align-items: center;
-  justify-content: center;
-  gap: 0.5rem;
-  height: 220px;
-  color: #adb5bd;
-  text-align: center;
-
-  i {
-    font-size: 2rem;
-    opacity: 0.6;
-  }
-
-  span {
-    font-size: 0.85rem;
-    color: #868e96;
-  }
-
-  &.chart-empty-success i {
-    color: #198754;
-    opacity: 0.8;
-  }
-}
-
-.chart-tall + .chart-empty,
-.chart-container.chart-tall ~ .chart-empty {
-  height: 320px;
-}
-
-// ==========================================
-// SKELETON LOADERS
-// ==========================================
-@keyframes skeleton-shimmer {
-  0% { background-position: -200px 0; }
-  100% { background-position: calc(200px + 100%) 0; }
-}
-
-.skeleton {
-  background: linear-gradient(90deg, #eef0f2 25%, #f7f8f9 37%, #eef0f2 63%);
-  background-size: 400px 100%;
-  animation: skeleton-shimmer 1.4s ease infinite;
-  border-radius: 6px;
-}
-
-.skeleton-label {
-  height: 10px;
-  width: 60%;
-}
-
-.skeleton-value {
-  height: 22px;
-  width: 45%;
-}
-
-.skeleton-sub {
-  height: 10px;
-  width: 80%;
-}
-
-.skeleton-title {
-  height: 16px;
-  width: 40%;
-}
-
-.chart-skeleton {
-  height: 260px;
-  width: 100%;
-}
-
-.chart-skeleton.chart-tall {
-  height: 320px;
-}
-
 // ==========================================
 // TABS
 // ==========================================
@@ -428,12 +299,127 @@
     min-width: 64px;
   }
 
+  // Explicit neutral colours for every state (no blue, no theme-dependent text colour), so the page numbers are
+  // always readable -- not only while hovered.
   .page-link {
     cursor: pointer;
     user-select: none;
+    min-width: 2.1rem;
+    text-align: center;
+    background-color: #ffffff !important;
+    color: #212529 !important;
+    border: 1px solid #ced4da !important;
+    font-weight: 500;
+    transition: background-color 0.12s ease, color 0.12s ease, border-color 0.12s ease;
+
+    &:hover {
+      background-color: #e9ecef !important;
+      color: #000000 !important;
+      border-color: #adb5bd !important;
+    }
+
+    &:focus,
+    &:focus-visible {
+      box-shadow: 0 0 0 0.15rem rgba(33, 37, 41, 0.15) !important;
+      outline: none;
+    }
+  }
+
+  .page-item.active .page-link {
+    background-color: #343a40 !important;
+    color: #ffffff !important;
+    border-color: #343a40 !important;
+    font-weight: 700;
   }
 
   .page-item.disabled .page-link {
     pointer-events: none;
+    background-color: #f8f9fa !important;
+    color: #868e96 !important;
+    border-color: #dee2e6 !important;
   }
 }
+
+// ==========================================
+// TARGET OBJECT CELL + RUN-TYPE TAG
+// One non-wrapping row, so a Retry/Restart tag sits beside the object badge instead of dropping underneath it
+// and making that row taller than its neighbours.
+// ==========================================
+.object-cell {
+  display: flex;
+  align-items: center;
+  flex-wrap: nowrap;
+  gap: 0.4rem;
+}
+
+.run-tag {
+  display: inline-flex;
+  align-items: center;
+  gap: 0.25rem;
+  padding: 0.15rem 0.5rem;
+  font-size: 0.7rem;
+  font-weight: 600;
+  line-height: 1.4;
+  white-space: nowrap;
+  border-radius: 999px;
+  border: 1px solid transparent;
+
+  i { font-size: 0.75rem; }
+}
+
+.run-tag-retry {
+  background: #fff3cd;
+  color: #664d03;
+  border-color: #ffe69c;
+}
+
+.run-tag-restart {
+  background: #cff4fc;
+  color: #055160;
+  border-color: #9eeaf9;
+}
+
+// ==========================================
+// PASS RATE BADGES (high-contrast text)
+// ==========================================
+.pass-badge {
+  display: inline-flex;
+  align-items: center;
+  gap: 0.35rem;
+  padding: 0.25rem 0.6rem;
+  font-size: 0.75rem;
+  font-weight: 600;
+  white-space: nowrap;
+  border-radius: 999px;
+  border: 1px solid transparent;
+}
+
+.pass-badge-success { background: #d1e7dd; color: #0a3622; border-color: #a3cfbb; }
+.pass-badge-warning { background: #fff3cd; color: #4d3a00; border-color: #ffda6a; }
+.pass-badge-danger  { background: #f8d7da; color: #58151c; border-color: #f1aeb5; }
+.pass-badge-neutral { background: #e9ecef; color: #212529; border-color: #ced4da; }
+
+// ==========================================
+// MIGRATION MODE BADGE
+// Explicit colours (not Bootstrap utilities) so the theme can't turn the text white-on-white.
+// ==========================================
+.mode-badge {
+  display: inline-flex;
+  align-items: center;
+  gap: 0.35rem;
+  width: fit-content;
+  padding: 0.25rem 0.6rem;
+  font-size: 0.75rem;
+  font-weight: 600;
+  line-height: 1.3;
+  white-space: nowrap;
+  border-radius: 999px;
+  border: 1px solid transparent;
+  color: #212529 !important;
+
+  i { color: inherit !important; }
+}
+
+.mode-api    { background: #cfe2ff; border-color: #9ec5fe; color: #052c65 !important; }
+.mode-csv    { background: #e2e3e5; border-color: #c4c8cb; color: #2b2f32 !important; }
+.mode-staged { background: #e0cffc; border-color: #c29ffa; color: #2c0b5e !important; }

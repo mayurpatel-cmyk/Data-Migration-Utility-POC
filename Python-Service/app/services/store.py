@@ -11,7 +11,6 @@ from functools import lru_cache
 from datetime import datetime, timezone
 from typing import Any, Dict, Iterator, List, Optional, Sequence, Tuple
 
-# Absolute path; set SURESHIFT_RUNS_DIR so a restart from another working directory still finds old runs.
 BASE_RUNS_DIR = os.path.abspath(os.environ.get("SURESHIFT_RUNS_DIR") or os.path.join(os.getcwd(), "SureShift_staging_databases", "runs"))
 _ID_RE = re.compile(r"^[A-Za-z0-9_-]+$")
 _STRIPPED_REQUEST_KEYS = {"authToken", "sourceRecords"}
@@ -49,6 +48,11 @@ CREATE TABLE IF NOT EXISTS pending_revert (
 CREATE TABLE IF NOT EXISTS ref_raw (
     job_idx INTEGER NOT NULL, row_idx INTEGER NOT NULL, raw_json TEXT NOT NULL,
     PRIMARY KEY (job_idx, row_idx)
+);
+CREATE TABLE IF NOT EXISTS row_prior (
+    job_idx INTEGER NOT NULL, pass_no INTEGER NOT NULL, row_idx INTEGER NOT NULL,
+    state TEXT NOT NULL, error TEXT, skip_reason TEXT, source_key TEXT,
+    PRIMARY KEY (job_idx, pass_no, row_idx)
 );
 CREATE TABLE IF NOT EXISTS row_edit (
     id INTEGER PRIMARY KEY AUTOINCREMENT, job_idx INTEGER NOT NULL, row_idx INTEGER NOT NULL,
@@ -94,11 +98,6 @@ def _dumps(value: Any) -> str:
     return json.dumps(value, default=str)
 
 
-# ---------------------------------------------------------------------------------------------
-# Error grouping. CRM messages embed row-specific data (record ids, emails, values, numbers), so grouping by the
-# raw text produced one "group" per row. error_pattern() replaces that data with placeholders so every row that
-# failed for the same reason lands in ONE group; field names and error codes are kept so different problems stay apart.
-# ---------------------------------------------------------------------------------------------
 _P_PICKLIST = re.compile(r"(bad value for restricted picklist field:)\s*.*", re.I | re.S)
 _P_TOO_LARGE = re.compile(r"(data value too large:)\s*.*?(\(max length=)", re.I | re.S)
 _P_FROM_STRING = re.compile(r'(from String )"[^"]*"', re.I)
@@ -300,7 +299,10 @@ class RunStore:
             "updatedAt": row["updated_at"],
             "counts": counts,
             "resumable": status in ("interrupted", "cancelled"),
-            "retryable": status == "completed" and (counts.get("error", 0) > 0 or counts.get("pending", 0) > 0),
+            "retryable": status == "completed" and (
+                counts.get("error", 0) > 0 or counts.get("pending", 0) > 0 or self.file_failure_total() > 0
+            ),
+            **self.run_kind_info(row, meta),
             "startedBy": meta.get("startedBy"),
             "participants": (meta.get("participants") or [])[-5:],
             "sourceCrm": meta.get("sourceCrm"),
@@ -354,6 +356,21 @@ class RunStore:
 
     def mark_files_done(self, job_idx: int) -> None:
         self.set_kv(f"files_done:{job_idx}", "1")
+
+    def file_failure_counts(self) -> Dict[int, int]:
+        """{job_idx: files/attachments that failed to copy} for jobs whose last file pass had failures."""
+        out: Dict[int, int] = {}
+        for r in self._conn.execute("SELECT key, value FROM kv WHERE key LIKE 'file_failures:%'").fetchall():
+            try:
+                n = int(r["value"])
+                if n > 0:
+                    out[int(r["key"].split(":", 1)[1])] = n
+            except (ValueError, IndexError):
+                continue
+        return out
+
+    def file_failure_total(self) -> int:
+        return sum(self.file_failure_counts().values())
 
     def get_job_meta(self, job_idx: int) -> Dict[str, Any]:
         return json.loads(self.get_kv(f"meta:{job_idx}") or "{}")
@@ -577,15 +594,19 @@ class RunStore:
         return success, errors, skipped
 
     # ------------------------------------------------------------------ retry-failed fork
-    def fork_for_retry(self) -> "RunStore":
+    def fork_for_retry(self, only_pending: bool = False) -> "RunStore":
         """
         Child run = full copy of this run (source rows, queue, finished rows) with failed rows reset to
         pending. Because finished rows are carried over, the child's final report is the merged latest
         state of every row, and the passes re-run in the original order.
         """
-        failed = self._conn.execute("SELECT COUNT(*) AS n FROM row_state WHERE state IN ('error','pending')").fetchone()["n"]
-        if not failed:
-            raise ValueError("This run has no failed rows to retry.")
+        # only_pending: the user picked specific failed rows (they are 'pending' now); the others must stay failed.
+        states = "('pending')" if only_pending else "('error','pending')"
+        failed = self._conn.execute(f"SELECT COUNT(*) AS n FROM row_state WHERE state IN {states}").fetchone()["n"]
+        # Files that failed to copy are retried too (not when the user picked specific rows).
+        file_failed_jobs = [] if only_pending else sorted(self.file_failure_counts())
+        if not failed and not file_failed_jobs:
+            raise ValueError("This run has no records waiting to be retried." if only_pending else "This run has no failed rows to retry.")
 
         new_id = f"run_{datetime.now().strftime('%Y%m%d%H%M%S')}_{uuid.uuid4().hex[:8]}"
         path = _db_path(self.actor_id, new_id)
@@ -596,6 +617,8 @@ class RunStore:
             dst.close()
 
         child = RunStore(self.actor_id, new_id, path)
+        parent_round = int(self.run_meta().get("retryRound") or (1 if self.run_kind_info()["runKind"] == "retry" else 0))
+        child.set_run_meta(runKind="retry", retryRound=parent_round + 1, resumeCount=0)  # label it before anything else sees it
         now_iso, now = _now_iso(), time.time()
         with child._tx() as c:
             c.execute(
@@ -603,11 +626,13 @@ class RunStore:
                 "lock_expires_at=NULL, created_at=?, updated_at=?",
                 (new_id, self.actor_id, self.run_id, now_iso, now_iso),
             )
-            c.execute(
-                "UPDATE row_state SET state='pending', error=NULL, skip_reason=NULL, attempts=0, updated_at=? "
-                "WHERE state='error' OR (state='skipped' AND skip_reason LIKE 'parent_failed%')",
-                (now,),
-            )
+            if not only_pending:
+                RunStore._stash_prior(c, "state='error' OR (state='skipped' AND skip_reason LIKE 'parent_failed%')", ())
+                c.execute(
+                    "UPDATE row_state SET state='pending', error=NULL, skip_reason=NULL, attempts=0, updated_at=? "
+                    "WHERE state='error' OR (state='skipped' AND skip_reason LIKE 'parent_failed%')",
+                    (now,),
+                )
             c.execute("UPDATE job SET bulk_job_id=NULL, bulk_rows=NULL")
             for r in c.execute("SELECT DISTINCT job_idx FROM pending_revert").fetchall():
                 c.execute("DELETE FROM kv WHERE key=?", (f"done:{r['job_idx']}",))
@@ -615,6 +640,9 @@ class RunStore:
             for r in c.execute("SELECT DISTINCT job_idx FROM row_state WHERE state='pending'").fetchall():
                 c.execute("DELETE FROM kv WHERE key IN (?, ?)", (f"done:{r['job_idx']}", f"files_done:{r['job_idx']}"))
                 c.execute("INSERT OR REPLACE INTO kv (key, value) VALUES (?, '1')", (f"refresh_refs:{r['job_idx']}",))
+            for fj in file_failed_jobs:
+                # re-run this job's file pass; files already copied are skipped by the file checkpoint
+                c.execute("DELETE FROM kv WHERE key IN (?, ?)", (f"done:{fj}", f"files_done:{fj}"))
         return child
 
     # ------------------------------------------------------------------ org identity / ownership / stop reason
@@ -625,6 +653,25 @@ class RunStore:
         meta = self.run_meta()
         meta.update(values)
         self.set_kv("run_meta", _dumps(meta))
+
+    def run_kind_info(self, row: Optional[sqlite3.Row] = None, meta: Optional[Dict[str, Any]] = None) -> Dict[str, Any]:
+        """
+        What kind of run this is, for the recovery panel and the audit report:
+          migration = the original run, retry = child run that re-sends failed / corrected rows (round 1, 2, ...),
+          restart = "start over" run. Runs created before this was recorded are inferred from their history.
+        """
+        row = row or self._run_row()
+        meta = meta if meta is not None else self.run_meta()
+        kind = meta.get("runKind")
+        if not kind:
+            kind = "migration"
+            if row["parent_run_id"]:
+                actions = [p.get("action") for p in (meta.get("participants") or [])]
+                last = next((a for a in reversed(actions) if a in ("retry_failed", "restart")), None)
+                kind = "restart" if last == "restart" else "retry"
+        retry_round = int(meta.get("retryRound") or (1 if kind == "retry" else 0))
+        return {"runKind": kind, "retryRound": retry_round, "resumeCount": int(meta.get("resumeCount") or 0),
+                "retryOf": row["parent_run_id"] if kind == "retry" else None}
 
     def add_participant(self, user_id: str, name: Optional[str], action: str) -> None:
         meta = self.run_meta()
@@ -683,8 +730,9 @@ class RunStore:
         return out
 
     # ------------------------------------------------------------------ failed rows: read, edit, requeue
-    def failed_rows(self, job_idx: Optional[int], state: str, search: str, offset: int, limit: int,
-                    error_key: str = "") -> Tuple[int, List[Dict[str, Any]]]:
+    @staticmethod
+    def _failed_base(job_idx: Optional[int], state: str, search: str, error_key: str) -> Tuple[str, List[Any]]:
+        """Shared FROM/WHERE for the failed-rows list and the "select everything matching" requeue."""
         conds = ["r.state='skipped' AND r.skip_reason LIKE 'parent_failed%'"] if state == "blocked" else ["r.state='error'"]
         params: List[Any] = []
         if job_idx is not None:
@@ -699,6 +747,11 @@ class RunStore:
             params += [like, like]
         base = ("FROM row_state r JOIN extracted e ON e.job_idx=r.job_idx AND e.row_idx=r.row_idx WHERE "
                 + " AND ".join(conds))
+        return base, params
+
+    def failed_rows(self, job_idx: Optional[int], state: str, search: str, offset: int, limit: int,
+                    error_key: str = "") -> Tuple[int, List[Dict[str, Any]]]:
+        base, params = self._failed_base(job_idx, state, search, error_key)
         total = self._conn.execute(f"SELECT COUNT(*) AS n {base}", params).fetchone()["n"]
         rows = self._conn.execute(
             "SELECT r.job_idx, r.pass_no, r.row_idx, r.state, r.error, r.skip_reason, r.attempts, e.source_json "
@@ -737,13 +790,15 @@ class RunStore:
             ).fetchone()["n"]
 
         waiting_total = count("")
+        can_discard_sql = self._discardable_sql()
+        discardable_total = count(f" AND {can_discard_sql}")
         edited_total = count(f" AND {edited_sql}")
         where = f" AND {edited_sql}" if edited_only else ""
         total = edited_total if edited_only else waiting_total
 
         rows = self._conn.execute(
             "SELECT r.job_idx, r.row_idx, MIN(r.pass_no) AS pass_no, MAX(r.attempts) AS attempts, "
-            f"e.source_json, {edited_sql} AS has_edit {base}{where} "
+            f"e.source_json, {edited_sql} AS has_edit, MAX({can_discard_sql}) AS can_discard {base}{where} "
             "GROUP BY r.job_idx, r.row_idx ORDER BY has_edit DESC, r.job_idx, r.row_idx LIMIT ? OFFSET ?",
             [*params, limit, offset],
         ).fetchall()
@@ -770,11 +825,11 @@ class RunStore:
                 rec.pop(k, None)
             changes = [c for c in edits_by_row.get((r["job_idx"], r["row_idx"]), {}).values() if (c["from"] or "") != (c["to"] or "")]
             out.append({"jobIdx": r["job_idx"], "passNo": r["pass_no"], "rowIdx": r["row_idx"],
-                        "attempts": r["attempts"], "edits": changes, "record": rec})
-        return {"total": total, "waitingTotal": waiting_total, "editedTotal": edited_total, "rows": out}
+                        "attempts": r["attempts"], "edits": changes, "record": rec, "canDiscard": bool(r["can_discard"])})
+        return {"total": total, "waitingTotal": waiting_total, "editedTotal": edited_total,
+                "discardableTotal": discardable_total, "rows": out}
 
     def failure_groups(self, job_idx: Optional[int]) -> List[Dict[str, Any]]:
-        # One group per (job, error PATTERN): rows that failed for the same reason are counted together.
         sql = "SELECT job_idx, err_pat(error) AS message, COUNT(*) AS n FROM row_state WHERE state='error'"
         params: List[Any] = []
         if job_idx is not None:
@@ -826,6 +881,7 @@ class RunStore:
                     continue
                 c.execute("UPDATE extracted SET source_json=? WHERE job_idx=? AND row_idx=?", (_dumps(rec), job_idx, row_idx))
                 changed_rows += 1
+                self._stash_prior(c, "job_idx=? AND row_idx=? AND state IN ('error','skipped')", (job_idx, row_idx))
                 cur = c.execute(
                     "UPDATE row_state SET state='pending', error=NULL, skip_reason=NULL, attempts=0, updated_at=? "
                     "WHERE job_idx=? AND row_idx=? AND state IN ('error','skipped')", (now, job_idx, row_idx))
@@ -835,22 +891,176 @@ class RunStore:
                     keys_by_job.setdefault(job_idx, set()).add(k["source_key"])
                 touched_jobs.add(job_idx)
 
+            unblocked = self._release_children(c, keys_by_job, touched_jobs, now)
+
+        return {"rowsChanged": changed_rows, "rowsRequeued": requeued, "rowsUnblocked": unblocked, "jobs": sorted(touched_jobs)}
+
+    @staticmethod
+    def _release_children(c: sqlite3.Connection, keys_by_job: Dict[int, set], touched_jobs: set, now: float) -> int:
+        """
+        After rows were put back to 'pending': release the child rows that were blocked only by them, and re-open
+        the touched jobs (a finished job must be re-entered to send its re-queued rows; references are re-mapped).
+        """
+        unblocked = 0
+        for job_idx, keys in keys_by_job.items():
+            keys = list(keys)
+            for start in range(0, len(keys), 500):
+                chunk = keys[start:start + 500]
+                marks = ",".join("?" * len(chunk))
+                RunStore._stash_prior(
+                    c, f"job_idx=? AND state='skipped' AND skip_reason LIKE 'parent_failed%' AND source_key IN ({marks})",
+                    [job_idx, *chunk])
+                cur = c.execute(
+                    "UPDATE row_state SET state='pending', skip_reason=NULL, attempts=0, updated_at=? "
+                    f"WHERE job_idx=? AND state='skipped' AND skip_reason LIKE 'parent_failed%' AND source_key IN ({marks})",
+                    [now, job_idx, *chunk])
+                unblocked += cur.rowcount
+        for job_idx in touched_jobs:
+            c.execute("DELETE FROM kv WHERE key IN (?, ?)", (f"done:{job_idx}", f"files_done:{job_idx}"))
+            c.execute("INSERT OR REPLACE INTO kv (key, value) VALUES (?, '1')", (f"refresh_refs:{job_idx}",))
+        return unblocked
+
+    def requeue_rows(self, rows: Sequence[Tuple[int, int]]) -> Dict[str, Any]:
+        """
+        Move the given FAILED rows (job_idx, row_idx) to 'pending' without touching their data, so the next
+        Retry (onlyQueued) / Resume sends exactly these. Rows that are not in 'error' are left alone.
+        """
+        pairs = sorted({(int(j), int(r)) for j, r in rows})
+        requeued = 0
+        touched: set = set()
+        keys_by_job: Dict[int, set] = {}
+        now = time.time()
+        with self._tx() as c:
+            for job_idx, row_idx in pairs:
+                self._stash_prior(c, "job_idx=? AND row_idx=? AND state='error'", (job_idx, row_idx))
+                cur = c.execute(
+                    "UPDATE row_state SET state='pending', error=NULL, skip_reason=NULL, attempts=0, updated_at=? "
+                    "WHERE job_idx=? AND row_idx=? AND state='error'", (now, job_idx, row_idx))
+                if not cur.rowcount:
+                    continue
+                requeued += cur.rowcount
+                touched.add(job_idx)
+                for k in c.execute("SELECT DISTINCT source_key FROM row_state WHERE job_idx=? AND row_idx=? AND source_key != ''",
+                                   (job_idx, row_idx)).fetchall():
+                    keys_by_job.setdefault(job_idx, set()).add(k["source_key"])
+            unblocked = self._release_children(c, keys_by_job, touched, now)
+        return {"rowsRequeued": requeued, "rowsUnblocked": unblocked, "jobs": sorted(touched)}
+
+    @staticmethod
+    def _stash_prior(c: sqlite3.Connection, where: str, params: Sequence[Any]) -> None:
+        """
+        Remember how rows looked BEFORE they were moved to 'pending' (their error / skip reason), so a user can
+        discard them from "Ready to retry" and get them back in "Failed" exactly as they were.
+        Call this BEFORE the UPDATE that clears the error.
+        """
+        c.execute(
+            "INSERT OR REPLACE INTO row_prior (job_idx, pass_no, row_idx, state, error, skip_reason, source_key) "
+            f"SELECT job_idx, pass_no, row_idx, state, error, skip_reason, source_key FROM row_state WHERE {where}",
+            list(params))
+
+    _PRIOR_EXISTS = ("EXISTS (SELECT 1 FROM row_prior p WHERE p.job_idx=r.job_idx AND p.row_idx=r.row_idx "
+                     "AND p.pass_no=r.pass_no)")
+    _EDITED_EXISTS = ("EXISTS (SELECT 1 FROM row_edit x WHERE x.job_idx=r.job_idx AND x.row_idx=r.row_idx "
+                      "AND COALESCE(x.old_value,'') != COALESCE(x.new_value,''))")
+
+    def _discardable_sql(self) -> str:
+        """
+        SQL: "this queued row may be discarded back to Failed".
+          * its error was saved when it was queued (row_prior), or
+          * it was queued BEFORE errors were saved: in a finished run every 'pending' row was queued by a user
+            (a finished run has no never-sent rows), so it is safe; in an interrupted run only rows the user
+            corrected count, because the rest may simply not have been sent yet.
+        """
+        if self.effective_status() == "completed":
+            return "1"
+        return f"({self._PRIOR_EXISTS} OR {self._EDITED_EXISTS})"
+
+    def discard_rows(self, rows: Sequence[Tuple[int, int]]) -> Dict[str, Any]:
+        """
+        Undo "Ready to retry" for the given (job_idx, row_idx) pairs: each queued row goes back to the state it had
+        before it was queued ('error' with its original message, or 'skipped' while its parent is failed). Values the
+        user corrected are KEPT (and stay audited), so the row can be edited again in the Failed list.
+        Rows that were never failed (e.g. still waiting because a run was interrupted) cannot be discarded.
+        A failed parent that comes back also re-blocks the children that were released together with it.
+        """
+        pairs = sorted({(int(j), int(r)) for j, r in rows})
+        reblocked = 0
+        done_pairs: set = set()   # distinct records (a record can sit in several passes)
+        touched: set = set()
+        keys_by_job: Dict[int, set] = {}
+        now = time.time()
+        legacy_ok = self._discardable_sql()
+        with self._tx() as c:
+            for job_idx, row_idx in pairs:
+                found = c.execute(
+                    "SELECT r.pass_no, r.source_key, p.state AS p_state, p.error AS p_error, p.skip_reason AS p_skip, "
+                    f"(p.job_idx IS NOT NULL) AS has_prior, ({legacy_ok}) AS legacy_ok "
+                    "FROM row_state r LEFT JOIN row_prior p ON p.job_idx=r.job_idx AND p.pass_no=r.pass_no AND p.row_idx=r.row_idx "
+                    "WHERE r.job_idx=? AND r.row_idx=? AND r.state='pending' ORDER BY r.pass_no", (job_idx, row_idx)).fetchall()
+                first_pass = True
+                for f in found:
+                    if not f["has_prior"]:
+                        if not f["legacy_ok"]:
+                            continue
+                        # queued before errors were saved: first pass is the failed one, later passes were blocked by it
+                        f = {**dict(f), "p_state": "error" if first_pass else "skipped", "p_error": None,
+                             "p_skip": None if first_pass else "parent_failed"}
+                    first_pass = False
+                    error = f["p_error"]
+                    if f["p_state"] == "error" and not error:
+                        error = "Moved back from Ready to retry (the original error message was not recorded)."
+                    c.execute(
+                        "UPDATE row_state SET state=?, error=?, skip_reason=?, attempts=0, updated_at=? "
+                        "WHERE job_idx=? AND pass_no=? AND row_idx=? AND state='pending'",
+                        (f["p_state"], error, f["p_skip"], now, job_idx, f["pass_no"], row_idx))
+                    c.execute("DELETE FROM row_prior WHERE job_idx=? AND pass_no=? AND row_idx=?", (job_idx, f["pass_no"], row_idx))
+                    done_pairs.add((job_idx, row_idx))
+                    touched.add(job_idx)
+                    if f["p_state"] == "error" and f["source_key"]:
+                        keys_by_job.setdefault(job_idx, set()).add(f["source_key"])
+
+            # children that were released together with a parent that is failed again must be blocked again
             for job_idx, keys in keys_by_job.items():
                 keys = list(keys)
                 for start in range(0, len(keys), 500):
                     chunk = keys[start:start + 500]
                     marks = ",".join("?" * len(chunk))
-                    cur = c.execute(
-                        "UPDATE row_state SET state='pending', skip_reason=NULL, attempts=0, updated_at=? "
-                        f"WHERE job_idx=? AND state='skipped' AND skip_reason LIKE 'parent_failed%' AND source_key IN ({marks})",
-                        [now, job_idx, *chunk])
-                    unblocked += cur.rowcount
+                    for ch in c.execute(
+                            "SELECT r.pass_no, r.row_idx, p.error AS p_error, p.skip_reason AS p_skip "
+                            "FROM row_state r JOIN row_prior p ON p.job_idx=r.job_idx AND p.pass_no=r.pass_no AND p.row_idx=r.row_idx "
+                            f"WHERE r.job_idx=? AND r.state='pending' AND p.state='skipped' AND r.source_key IN ({marks})",
+                            [job_idx, *chunk]).fetchall():
+                        c.execute(
+                            "UPDATE row_state SET state='skipped', error=?, skip_reason=?, attempts=0, updated_at=? "
+                            "WHERE job_idx=? AND pass_no=? AND row_idx=? AND state='pending'",
+                            (ch["p_error"], ch["p_skip"], now, job_idx, ch["pass_no"], ch["row_idx"]))
+                        c.execute("DELETE FROM row_prior WHERE job_idx=? AND pass_no=? AND row_idx=?", (job_idx, ch["pass_no"], ch["row_idx"]))
+                        reblocked += 1
+        return {"rowsDiscarded": len(done_pairs), "rowsReblocked": reblocked, "requested": len(pairs), "jobs": sorted(touched)}
 
-            for job_idx in touched_jobs:  # a finished job must be re-entered to send its re-queued rows
-                c.execute("DELETE FROM kv WHERE key IN (?, ?)", (f"done:{job_idx}", f"files_done:{job_idx}"))
-                c.execute("INSERT OR REPLACE INTO kv (key, value) VALUES (?, '1')", (f"refresh_refs:{job_idx}",))
+    def discard_matching(self, job_idx: Optional[int], search: str, edited_only: bool) -> Dict[str, Any]:
+        """discard_rows for EVERY queued row matching the Ready-list filter (all pages)."""
+        conds = ["r.state='pending'", self._discardable_sql()]
+        params: List[Any] = []
+        if job_idx is not None:
+            conds.append("r.job_idx=?")
+            params.append(job_idx)
+        if search:
+            conds.append("e.source_json LIKE ?")
+            params.append(f"%{search}%")
+        if edited_only:
+            conds.append("EXISTS (SELECT 1 FROM row_edit x WHERE x.job_idx=r.job_idx AND x.row_idx=r.row_idx "
+                         "AND COALESCE(x.old_value,'') != COALESCE(x.new_value,''))")
+        found = self._conn.execute(
+            "SELECT DISTINCT r.job_idx, r.row_idx FROM row_state r JOIN extracted e ON e.job_idx=r.job_idx AND e.row_idx=r.row_idx "
+            "WHERE " + " AND ".join(conds), params).fetchall()
+        return self.discard_rows([(r["job_idx"], r["row_idx"]) for r in found])
 
-        return {"rowsChanged": changed_rows, "rowsRequeued": requeued, "rowsUnblocked": unblocked, "jobs": sorted(touched_jobs)}
+    def requeue_matching(self, job_idx: Optional[int], search: str, error_key: str) -> Dict[str, Any]:
+        """requeue_rows for EVERY failed row matching the failed-list filter (all pages)."""
+        base, params = self._failed_base(job_idx, "error", search, error_key)
+        found = self._conn.execute(f"SELECT DISTINCT r.job_idx, r.row_idx {base}", params).fetchall()
+        return self.requeue_rows([(r["job_idx"], r["row_idx"]) for r in found])
 
     def mass_update(self, job_idx: int, field: str, value: Any, error_contains: str, editor: str,
                     error_key: str = "") -> Dict[str, Any]:
@@ -890,6 +1100,7 @@ class RunStore:
             )
             for kv in self._conn.execute("SELECT key, value FROM kv WHERE key LIKE 'csv:%' OR key='run_meta'").fetchall():
                 c.execute("INSERT OR REPLACE INTO kv (key, value) VALUES (?, ?)", (kv["key"], kv["value"]))
+        child.set_run_meta(runKind="restart", retryRound=0, resumeCount=0)
         return child  # the caller marks the parent 'superseded' once it has passed its safety checks
 
     def requeue_failed(self) -> int:
@@ -898,6 +1109,7 @@ class RunStore:
         with self._tx() as c:
             jobs = [r["job_idx"] for r in c.execute(
                 "SELECT DISTINCT job_idx FROM row_state WHERE state='error' OR (state='skipped' AND skip_reason LIKE 'parent_failed%')").fetchall()]
+            self._stash_prior(c, "state='error' OR (state='skipped' AND skip_reason LIKE 'parent_failed%')", ())
             cur = c.execute(
                 "UPDATE row_state SET state='pending', error=NULL, skip_reason=NULL, attempts=0, updated_at=? "
                 "WHERE state='error' OR (state='skipped' AND skip_reason LIKE 'parent_failed%')", (now,))

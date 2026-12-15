@@ -3,6 +3,7 @@ import re
 import difflib
 from typing import List, Dict, Any, Optional
 
+import httpx
 from fastapi import APIRouter, Depends, HTTPException
 from pydantic import BaseModel, Field
 
@@ -10,10 +11,15 @@ from app.api.dependencies.auth import get_current_user
 from app.services.crm_service import CrmService
 from app.services.crm_metadata_service import CrmMetadataService
 from app.services.crm_query_service import CrmQueryService
+from app.services.crm_picklist_sync_service import MultiCrmPicklistSyncService
 from app.services.ai_services import LocalAiService
+from app.services.id_mapping_service import IdMappingService
+from app.services.parent_scope_service import ParentScopeService, ParentScopeError, ScopeContext, record_id
 
 logger = logging.getLogger(__name__)
 router = APIRouter()
+
+PREVIEW_MAX_SCOPE_STATEMENTS = 25  # cap on Id-chunk statements a single Preview click may run
 
 # =========================================================
 # FETCH OBJECTS DYNAMICALLY (With Silent Token Refresh)
@@ -83,6 +89,7 @@ class PreviewFilterPayload(BaseModel):
     limit: int = 5
     role: str = "source"
     migrationTimeFilter: Optional[Dict[str, Any]] = None 
+    targetCrmId: str = ""   # required only when the query uses {{MIGRATED:<Object>}}
 
 @router.post("/api/metadata/preview-filter")
 async def get_filtered_preview(payload: PreviewFilterPayload, current_user = Depends(get_current_user)):
@@ -98,8 +105,68 @@ async def get_filtered_preview(payload: PreviewFilterPayload, current_user = Dep
 
     creds = CrmService.get_active_crm_credentials(current_user.id, crm_id, role)
 
+    scoped_queries: Optional[List[str]] = None   # one statement per combination of parent-Id chunks
+    scope_limit: Optional[int] = None            # the user's own trailing LIMIT, if any (Salesforce only)
+    zd_plan = None                               # Zendesk: also carries the exact-field row filter
+    if ParentScopeService.has_scope(query):
+        if not payload.targetCrmId:
+            raise HTTPException(status_code=400, detail="targetCrmId is required when the query uses {{MIGRATED:<Object>}}.")
+        tgt = CrmService.get_active_crm_credentials(current_user.id, payload.targetCrmId.lower(), "target")
+        scope_ctx = ScopeContext(
+            current_user.id, crm_id, payload.targetCrmId,
+            creds.get("instance_url") or creds.get("api_domain") or creds.get("subdomain"),
+            tgt.get("instance_url") or tgt.get("api_domain") or tgt.get("subdomain"),
+        )
+        try:
+            if crm_id == "zendesk":
+                zd_plan = ParentScopeService.plan_zendesk(query, scope_ctx, obj_name)
+                scoped_queries = zd_plan.queries
+            else:
+                scoped_queries, scope_limit, _ = ParentScopeService.expand(query, scope_ctx)
+        except ParentScopeError as exc:
+            raise HTTPException(status_code=400, detail=str(exc))
+        query = scoped_queries[0]
+
+    async def _scoped_preview():
+        """With several parents / many Ids the first statement can legitimately be empty while a later one has rows,
+        so walk the statements until the preview limit is filled."""
+        eff_limit = scope_limit if scope_limit else limit
+        records, seen_ids, first_used, ran = [], set(), None, 0
+        for q in scoped_queries[:PREVIEW_MAX_SCOPE_STATEMENTS]:
+            if len(records) >= eff_limit:
+                break
+            ran += 1
+            if zd_plan:
+                # over-fetch: rows whose scoped field is not a migrated parent are dropped below
+                res = await CrmQueryService.execute_zendesk_query(
+                    creds, obj_name, q, min(max(eff_limit * 10, 50), 200), payload.migrationTimeFilter
+                )
+            else:
+                res = await CrmQueryService.execute_salesforce_query(
+                    creds, obj_name, q, headers_list, eff_limit - len(records), payload.migrationTimeFilter
+                )
+            first_used = first_used or res.get("queryUsed")
+            for row in res.get("records", []):
+                if zd_plan and not zd_plan.keep(row):
+                    continue
+                rid = record_id(row)
+                if rid is not None:
+                    if rid in seen_ids:
+                        continue
+                    seen_ids.add(rid)
+                records.append(row)
+        used = first_used or query
+        if ran < len(scoped_queries) and len(records) < eff_limit:
+            used += f"  /* preview checked {ran} of {len(scoped_queries)} chunk(s); the full run checks all of them */"
+        elif len(scoped_queries) > 1:
+            used += f"  /* +{len(scoped_queries) - 1} more chunk(s) in the full run */"
+        return {"records": records[:eff_limit], "queryUsed": used}
+
     async def _fetch(token):
         creds["access_token"] = token
+
+        if scoped_queries and crm_id in ("salesforce", "zendesk"):
+            return await _scoped_preview()
 
         if crm_id == "salesforce":
             return await CrmQueryService.execute_salesforce_query(creds, obj_name, query, headers_list, limit,payload.migrationTimeFilter)
@@ -119,6 +186,18 @@ async def get_filtered_preview(payload: PreviewFilterPayload, current_user = Dep
             new_token = await CrmService.refresh_crm_token(current_user.id, crm_id, role)
             return await _fetch(new_token)
         raise e
+
+# =========================================================
+# MIGRATED PARENTS (drives "connected object" query suggestions)
+# =========================================================
+@router.get("/api/metadata/migrated-parents")
+async def get_migrated_parents(sourceCrm: str, targetCrm: str, current_user = Depends(get_current_user)):
+    """{ "parents": { "Account": 5, ... } } -- objects already migrated for this CRM + org pair."""
+    src = CrmService.get_active_crm_credentials(current_user.id, sourceCrm.lower(), "source")
+    tgt = CrmService.get_active_crm_credentials(current_user.id, targetCrm.lower(), "target")
+    inst = lambda c: c.get("instance_url") or c.get("api_domain") or c.get("subdomain")
+    counts = IdMappingService.get_mapped_counts(current_user.id, sourceCrm, targetCrm, inst(src), inst(tgt))
+    return {"parents": counts}
 
 # =========================================================
 # HIGH-SPEED HYBRID AI AUTO-MAPPING WITH TOKEN ALIGNMENT
@@ -288,3 +367,45 @@ async def ai_auto_map_fields(payload: AiAutoMapPayload, current_user = Depends(g
     except Exception as e:
         logger.exception("AI auto-map route crashed")
         raise HTTPException(status_code=500, detail="Internal Server Error while generating field mappings.")
+
+
+# =========================================================
+# PICKLIST ANALYSIS (dry run): which CSV values are missing in the TARGET picklist?
+# =========================================================
+class PicklistAnalyzeField(BaseModel):
+    csvField: str
+    targetField: str
+    values: List[str] = Field(default_factory=list, max_length=50000)  # distinct values of that CSV column
+
+
+class PicklistAnalyzePayload(BaseModel):
+    targetCrmId: str
+    targetObject: str
+    fields: List[PicklistAnalyzeField] = Field(..., max_length=100)
+
+
+@router.post("/api/metadata/picklist-analyze")
+async def analyze_csv_picklists(payload: PicklistAnalyzePayload, current_user=Depends(get_current_user)):
+    """Reads the target picklists and reports, per field, which of the supplied CSV values do not exist yet.
+    Nothing is created. The migration itself creates them when the mapping's syncPicklistValues flag is on."""
+    crm = payload.targetCrmId.lower()
+    if crm not in MultiCrmPicklistSyncService.SUPPORTED_CRMS:
+        raise HTTPException(status_code=400, detail=f"Picklist analysis is not supported for {crm}.")
+
+    creds = CrmService.get_active_crm_credentials(current_user.id, crm, "target")
+    mappings, rows = [], []
+    for f in payload.fields:
+        mappings.append({"csvField": f.csvField, "sfField": f.targetField, "syncPicklistValues": True})
+        rows.extend({f.csvField: v} for v in f.values)
+
+    async def _quiet(_msg: str, *_a, **_k):
+        return None
+
+    async with httpx.AsyncClient(timeout=60.0) as client:
+        try:
+            res = await MultiCrmPicklistSyncService.sync_from_rows(
+                client, crm, creds, current_user.id, payload.targetObject, mappings, rows, _quiet, dry_run=True,
+            )
+        except (httpx.HTTPError, HTTPException) as e:
+            raise HTTPException(status_code=502, detail=str(getattr(e, "detail", e))[:500])
+    return {"success": True, "fields": res["preview"], "skipped": res["skipped"], "failed": res["failed"]}

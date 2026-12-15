@@ -1,5 +1,5 @@
 /* eslint-disable @typescript-eslint/no-explicit-any */
-import { Component, OnInit, inject, ChangeDetectorRef, HostListener, ElementRef, signal } from '@angular/core';
+import { Component, OnInit, OnDestroy, NgZone, inject, ChangeDetectorRef, HostListener, ElementRef, signal } from '@angular/core';
 import { CommonModule } from '@angular/common';
 import { FormsModule } from '@angular/forms';
 import { read, utils, WorkBook, write } from 'xlsx';
@@ -21,6 +21,7 @@ interface MappingMeta {
   relationalExtIdField?: string;
   parentObjectName?: string;
   isLoadingParentFields?: boolean;
+  syncPicklistValues?: boolean;
 
   isDropdownOpen?: boolean;
   searchQuery?: string;
@@ -50,7 +51,7 @@ interface JobQueueItem {
   templateUrl: './default.component.html',
   styleUrls: ['./default.component.scss']
 })
-export class DefaultComponent implements OnInit {
+export class DefaultComponent implements OnInit, OnDestroy {
   private migrationService = inject(MigrationService);
   private cdr = inject(ChangeDetectorRef);
   private toastr = inject(ToastrService);
@@ -107,6 +108,11 @@ export class DefaultComponent implements OnInit {
 
   activeJobStatus: string = '';
   completedJobsCount: number = 0;
+  migrationRecordProgress = { processed: 0, total: 0 };
+  private migrationProgressByJob: Record<number, { processed: number; total: number }> = {};
+  elapsedMigrationSeconds = 0;
+  private migrationTimer: ReturnType<typeof setInterval> | null = null;
+  private migrationStartedAt = 0;
 
   targetCrmId: string = 'salesforce';
   sourceCrmId: string = 'csv';
@@ -116,7 +122,21 @@ export class DefaultComponent implements OnInit {
   showReviewPanel = false;
   reviewPanelMinimized = false;
   reviewPanelExpanded = false;
-  reviewFilter: 'mapped' | 'unmapped' = 'mapped';
+  reviewFilter: 'mapped' | 'unmapped' | 'ignored' = 'mapped';
+  reviewSearch = '';
+  reviewSourceFilter: 'all' | 'rule' | 'ai' | 'manual' = 'all';
+  readonly reviewPanelDefaultWidth = 920;
+  readonly reviewPanelDefaultHeight = 640;
+  reviewPanelTop = 80;
+  reviewPanelLeft = 80;
+  reviewPanelDragging = false;
+  private reviewPanelMoved = false;
+  private reviewPanelDragStart = { x: 0, y: 0 };
+  private reviewPanelDragOffset = { x: 0, y: 0 };
+  private reviewUsedTargets = new Set<string>();
+  private zone = inject(NgZone);
+  private destroyed = false;
+  private stopReviewDrag: (() => void) | null = null;
 
   ngOnInit() {
     const navState = history.state;
@@ -471,6 +491,11 @@ export class DefaultComponent implements OnInit {
 
   getSfFieldMeta(fieldName: string): any {
     return this.sfFields.find((f) => f.name === fieldName);
+  }
+
+    isPicklistField(fieldName: string): boolean {
+    const t = this.getSfFieldMeta(fieldName)?.type;
+    return t === 'picklist' || t === 'multipicklist';
   }
 
   getMissingRequiredFields(): string[] {
@@ -903,6 +928,261 @@ export class DefaultComponent implements OnInit {
     });
   }
 
+  // =====================================================================
+  // AUTO-MAP REVIEW PANEL
+  // =====================================================================
+  get reviewActiveMappings(): any[] {
+    return this.mappings.filter((m: any) => m.isActive !== false);
+  }
+
+  private get reviewMappedRows(): any[] {
+    return this.reviewActiveMappings.filter((m: any) => !!m.sfField);
+  }
+
+  get reviewMappedCount(): number {
+    return this.reviewMappedRows.length;
+  }
+
+  get reviewUnmappedCount(): number {
+    return this.reviewActiveMappings.length - this.reviewMappedCount;
+  }
+
+  get reviewIgnoredCount(): number {
+    return this.mappings.filter((m: any) => m.isActive === false).length;
+  }
+
+  get reviewAutoCount(): number {
+    return this.reviewMappedRows.filter((m: any) => m._mappedBy === 'rule').length;
+  }
+
+  get reviewAiCount(): number {
+    return this.reviewMappedRows.filter((m: any) => m._mappedBy === 'ai').length;
+  }
+
+  get reviewManualCount(): number {
+    return this.reviewMappedRows.filter((m: any) => !m._mappedBy).length;
+  }
+
+  get reviewProgressPct(): number {
+    const total = this.reviewActiveMappings.length;
+    return total ? Math.round((this.reviewMappedCount / total) * 100) : 0;
+  }
+
+  reviewPct(count: number): number {
+    const total = this.reviewActiveMappings.length;
+    return total ? (count / total) * 100 : 0;
+  }
+
+  get reviewMissing(): { count: number; text: string; extra: number } {
+    const missing = this.getMissingRequiredFields();
+    const shown = 5;
+    return { count: missing.length, text: missing.slice(0, shown).join(', '), extra: Math.max(0, missing.length - shown) };
+  }
+
+  get reviewRows(): any[] {
+    const q = this.reviewSearch.trim().toLowerCase();
+    return this.mappings.filter((m: any) => {
+      const ignored = m.isActive === false;
+      if (this.reviewFilter === 'ignored') {
+        if (!ignored) return false;
+      } else {
+        if (ignored) return false;
+        const mapped = !!m.sfField;
+        if (this.reviewFilter === 'mapped' ? !mapped : mapped) return false;
+        if (this.reviewFilter === 'mapped' && this.reviewSourceFilter !== 'all') {
+          if (this.reviewSourceFilter === 'manual' ? !!m._mappedBy : m._mappedBy !== this.reviewSourceFilter) return false;
+        }
+      }
+      if (!q) return true;
+      const meta = this.getSfFieldMeta(m.sfField);
+      return [m.csvField, m.sfField, meta?.label].some((v) => (v || '').toString().toLowerCase().includes(q));
+    });
+  }
+
+  get hasOpenReviewDropdown(): boolean {
+    return this.mappings.some((m: any) => m.isDropdownOpen);
+  }
+
+  getFieldTypeBadge(type: string | undefined): string {
+    if (!type) return 'bg-secondary';
+    const t = type.toLowerCase();
+    if (t.includes('string') || t.includes('text') || t.includes('email')) return 'bg-info text-dark';
+    if (t.includes('number') || t.includes('int') || t.includes('double') || t.includes('currency')) return 'bg-success';
+    if (t.includes('boolean')) return 'bg-warning text-dark';
+    if (t.includes('reference') || t.includes('lookup')) return 'bg-primary';
+    if (t.includes('date') || t.includes('time')) return 'bg-danger';
+    return 'bg-secondary';
+  }
+
+  isLookupMeta(meta: any): boolean {
+    const t = (meta?.type || '').toString().toLowerCase();
+    return t === 'reference' || t === 'lookup';
+  }
+
+  isRequiredMeta(meta: any): boolean {
+    return !!meta && (!!meta.isRequired || (!meta.nillable && !!meta.createable));
+  }
+
+  isReviewTargetUsed(fieldName: string): boolean {
+    return this.reviewUsedTargets.has(fieldName);
+  }
+
+  setReviewFilter(filter: 'mapped' | 'unmapped' | 'ignored'): void {
+    this.reviewFilter = filter;
+    this.closeAllDropdowns();
+  }
+
+  clearReviewSearch(): void {
+    this.reviewSearch = '';
+  }
+
+  reviewToggleDropdown(mapping: any, event: Event): void {
+    const trigger = event.currentTarget as HTMLElement | null;
+    const wasOpen = !!mapping.isDropdownOpen;
+    this.toggleDropdown(mapping, event);
+    if (wasOpen || !mapping.isDropdownOpen) return;
+
+    // Snapshot which targets other columns already use so the dropdown can flag them.
+    this.reviewUsedTargets = new Set(
+      this.mappings.filter((m: any) => m !== mapping && m.isActive !== false && m.sfField).map((m: any) => m.sfField as string)
+    );
+    // Keep the dropdown fully visible inside the scrolling list and ready for typing.
+    setTimeout(() => {
+      const menu = trigger?.parentElement?.querySelector('.rp-dd') as HTMLElement | null;
+      menu?.scrollIntoView({ block: 'nearest' });
+      (menu?.querySelector('input') as HTMLInputElement | null)?.focus();
+    });
+  }
+
+  restoreReviewMapping(mapping: any): void {
+    mapping.isActive = true;
+    this.mappings = [...this.mappings];
+    if (this.reviewIgnoredCount === 0) this.reviewFilter = 'unmapped';
+    this.cdr.detectChanges();
+  }
+
+  openReviewPanel(): void {
+    this.reviewPanelMinimized = false;
+    if (this.showReviewPanel) return;
+    this.reviewPanelExpanded = false;
+    const w = Math.min(this.reviewPanelDefaultWidth, window.innerWidth * 0.96);
+    const h = Math.min(this.reviewPanelDefaultHeight, window.innerHeight * 0.92);
+    this.reviewPanelLeft = Math.max(12, (window.innerWidth - w) / 2);
+    this.reviewPanelTop = Math.max(12, (window.innerHeight - h) / 2);
+    this.showReviewPanel = true;
+  }
+
+  closeReviewPanel(): void {
+    this.showReviewPanel = false;
+    this.reviewPanelExpanded = false;
+    this.reviewSearch = '';
+    this.reviewSourceFilter = 'all';
+    this.closeAllDropdowns();
+  }
+
+  minimizeReviewPanel(): void {
+    this.reviewPanelMinimized = true;
+    this.reviewPanelExpanded = false;
+    this.closeAllDropdowns();
+  }
+
+  restoreReviewPanel(): void {
+    this.reviewPanelMinimized = false;
+    this.clampReviewPanel();
+  }
+
+  toggleReviewPanelExpanded(): void {
+    if (this.reviewPanelMinimized) return;
+    this.reviewPanelExpanded = !this.reviewPanelExpanded;
+    this.closeAllDropdowns();
+  }
+
+  onReviewHeaderClick(): void {
+    if (this.reviewPanelMinimized && !this.reviewPanelMoved) this.restoreReviewPanel();
+  }
+
+  private clampReviewPanel(): void {
+    const minVisible = 120;
+    this.reviewPanelLeft = Math.min(Math.max(this.reviewPanelLeft, 0), Math.max(0, window.innerWidth - 320));
+    this.reviewPanelTop = Math.min(Math.max(this.reviewPanelTop, 0), Math.max(0, window.innerHeight - minVisible));
+  }
+
+  startReviewPanelDrag(event: MouseEvent): void {
+    if (event.button !== 0 || this.reviewPanelExpanded) return;
+    if ((event.target as HTMLElement).closest('button')) return;
+    const panelEl = (event.currentTarget as HTMLElement).closest('.floating-review-panel') as HTMLElement | null;
+    if (!panelEl) return;
+
+    const rect = panelEl.getBoundingClientRect();
+    this.reviewPanelDragOffset = { x: event.clientX - rect.left, y: event.clientY - rect.top };
+    this.reviewPanelDragStart = { x: event.clientX, y: event.clientY };
+    this.reviewPanelMoved = false;
+    this.reviewPanelDragging = true;
+    this.beginReviewDrag((e) => this.onReviewPanelDrag(e), () => (this.reviewPanelDragging = false));
+    event.preventDefault();
+  }
+
+  private onReviewPanelDrag(event: MouseEvent): void {
+    if (!this.reviewPanelDragging) return;
+    if (Math.abs(event.clientX - this.reviewPanelDragStart.x) > 3 || Math.abs(event.clientY - this.reviewPanelDragStart.y) > 3) {
+      this.reviewPanelMoved = true;
+    }
+    const margin = 60;
+    this.reviewPanelLeft = Math.min(Math.max(event.clientX - this.reviewPanelDragOffset.x, 0), window.innerWidth - margin);
+    this.reviewPanelTop = Math.min(Math.max(event.clientY - this.reviewPanelDragOffset.y, 0), window.innerHeight - margin);
+  }
+
+  private beginReviewDrag(onMove: (e: MouseEvent) => void, onEnd: () => void): void {
+    this.stopReviewDrag?.();
+    this.zone.runOutsideAngular(() => {
+      let raf = 0;
+      const move = (e: MouseEvent) => {
+        if (raf) return;
+        raf = requestAnimationFrame(() => {
+          raf = 0;
+          if (this.destroyed) return;
+          onMove(e);
+          this.cdr.detectChanges();
+        });
+      };
+      const cleanup = () => {
+        document.removeEventListener('mousemove', move);
+        document.removeEventListener('mouseup', up);
+        if (raf) cancelAnimationFrame(raf);
+        this.stopReviewDrag = null;
+      };
+      const up = () => {
+        cleanup();
+        if (this.destroyed) return;
+        this.zone.run(onEnd);
+      };
+      document.addEventListener('mousemove', move);
+      document.addEventListener('mouseup', up);
+      this.stopReviewDrag = cleanup;
+    });
+  }
+
+  @HostListener('document:keydown.escape')
+  onReviewPanelEscape(): void {
+    if (!this.showReviewPanel || this.reviewPanelMinimized || Swal.isVisible()) return;
+    if (this.hasOpenReviewDropdown) {
+      this.closeAllDropdowns();
+      return;
+    }
+    this.minimizeReviewPanel();
+  }
+
+  @HostListener('window:resize')
+  onReviewWindowResize(): void {
+    if (this.showReviewPanel && !this.reviewPanelExpanded) this.clampReviewPanel();
+  }
+
+  ngOnDestroy(): void {
+    this.destroyed = true;
+    this.stopMigrationTimer();
+    this.stopReviewDrag?.();
+  }
+
   private finishAutoMap(ruleMatchCount: number, aiMatchCount: number) {
     this.isAutoMapping = false;
     const totalMapped = ruleMatchCount + aiMatchCount;
@@ -915,8 +1195,7 @@ export class DefaultComponent implements OnInit {
       this.reviewFilter = 'unmapped';
     }
 
-    this.showReviewPanel = true;
-    this.reviewPanelMinimized = false;
+    this.openReviewPanel();
     this.mappings = [...this.mappings];
     this.cdr.detectChanges();
   }
@@ -931,9 +1210,6 @@ export class DefaultComponent implements OnInit {
     this.cdr.detectChanges();
   }
 
-  // Cancel: remove this field from mapping entirely (mirrors the API mapping screen's removeMapping action).
-  // CSV columns can't be deleted from the grid, so "removing" a mapping here means marking it ignored so it's
-  // excluded from the migration and skipped by Auto-Map, the same as the "-- Ignore this column --" option.
   removeMapping(mapping: MappingMeta) {
     mapping.isActive = false;
     mapping.sfField = '';
@@ -1032,6 +1308,7 @@ export class DefaultComponent implements OnInit {
 
   onSfFieldChange(mapping: MappingMeta) {
     const fieldMeta = this.getSfFieldMeta(mapping.sfField);
+    mapping.syncPicklistValues = false;
 
     if (this.supportsRelationalLookups && fieldMeta && fieldMeta.type === 'reference') {
       let parentObj = fieldMeta.referenceTo && fieldMeta.referenceTo.length > 0 ? fieldMeta.referenceTo[0] : null;
@@ -1086,6 +1363,38 @@ export class DefaultComponent implements OnInit {
       mapping.relationalExtIdField = '';
     }
   }
+
+  readonly dataValidationRoute = '/data-validation';
+
+  async goToDataValidation(): Promise<void> {
+    const queued = this.migrationQueue.length;
+    const mappedNow = this.getConfirmedCount(this.mappings);
+
+    if (queued > 0 || mappedNow > 0) {
+      const details: string[] = [];
+      if (queued > 0) details.push(`${queued} queued object${queued === 1 ? '' : 's'}`);
+      if (mappedNow > 0) details.push(`${mappedNow} mapped field${mappedNow === 1 ? '' : 's'} in the current mapping`);
+      const result = await Swal.fire({
+        title: 'Start a new migration?',
+        html: `You will be taken to Data Validation. Your ${details.join(' and ')} on this page will not be kept.`,
+        icon: 'warning',
+        showCancelButton: true,
+        confirmButtonColor: '#0d6efd',
+        confirmButtonText: 'Yes, continue',
+        cancelButtonText: 'Stay here'
+      });
+      if (!result.isConfirmed) return;
+    }
+
+    this.router
+      .navigateByUrl(this.dataValidationRoute, {
+        state: { sourceCrm: this.sourceCrmId, targetCrm: this.targetCrmId }
+      })
+      .then((success) => {
+        if (!success) this.toastr.error('Could not open the Data Validation page.', 'Navigation Error');
+      });
+  }
+
   queueAnotherObject() {
     const isDuplicate = this.migrationQueue.some((job) => job.targetObject === this.selectedObject);
     if (isDuplicate) {
@@ -1435,6 +1744,9 @@ export class DefaultComponent implements OnInit {
       if (result.isConfirmed) {
         this.isMigrating = true;
         this.completedJobsCount = 0;
+        this.migrationRecordProgress = { processed: 0, total: totalRows };
+        this.migrationProgressByJob = {};
+        this.elapsedMigrationSeconds = 0;
         this.activeJobStatus = `Initializing live connection to server...`;
         this.cdr.detectChanges();
 
@@ -1445,6 +1757,7 @@ export class DefaultComponent implements OnInit {
             const ws = new WebSocket(wsUrl);
 
             ws.onopen = () => {
+              this.startMigrationTimer();
               this.activeJobStatus = `Connection established. Preparing payload...`;
               this.cdr.detectChanges();
 
@@ -1477,6 +1790,17 @@ export class DefaultComponent implements OnInit {
             ws.onmessage = (event) => {
               const data = JSON.parse(event.data);
 
+              if (data.progress && Number.isInteger(data.progress.jobIndex)) {
+                const { jobIndex, processed, total } = data.progress;
+                if (Number.isFinite(processed) && Number.isFinite(total)) {
+                  this.migrationProgressByJob[jobIndex] = { processed, total };
+                  this.migrationRecordProgress.processed = Object.values(this.migrationProgressByJob)
+                    .reduce((sum, progress) => sum + progress.processed, 0);
+                }
+                this.cdr.detectChanges();
+                return;
+              }
+
               this.activeJobStatus = data.log;
 
               if (data.log.includes('Completed:')) {
@@ -1487,6 +1811,7 @@ export class DefaultComponent implements OnInit {
 
               if (data.status === 'Finished' || data.status === 'Failed') {
                 this.isMigrating = false;
+                this.stopMigrationTimer();
 
                 if (data.successData || data.errorData) {
                   this.successfulRecords = data.successData || [];
@@ -1513,6 +1838,7 @@ export class DefaultComponent implements OnInit {
 
             ws.onerror = (error) => {
               this.isMigrating = false;
+              this.stopMigrationTimer();
               this.toastr.error('Lost connection to the migration server.', 'Network Error');
               this.activeJobStatus = 'Connection Error';
               this.cdr.detectChanges();
@@ -1521,6 +1847,7 @@ export class DefaultComponent implements OnInit {
             ws.onclose = (event) => {
               if (this.isMigrating) {
                 this.isMigrating = false;
+                this.stopMigrationTimer();
                 this.toastr.warning('The server closed the connection unexpectedly.', 'Disconnected');
                 this.cdr.detectChanges();
               }
@@ -1528,12 +1855,43 @@ export class DefaultComponent implements OnInit {
           },
           error: () => {
             this.isMigrating = false;
+            this.stopMigrationTimer();
             this.toastr.error('Authentication expired. Please log in again.');
             this.router.navigate(['/login']);
           }
         });
       }
     });
+  }
+
+  get migrationRecordProgressPercent(): number {
+    if (!this.migrationRecordProgress.total) return 0;
+    return Math.min(100, (this.migrationRecordProgress.processed / this.migrationRecordProgress.total) * 100);
+  }
+
+  formatMigrationElapsed(): string {
+    const hours = Math.floor(this.elapsedMigrationSeconds / 3600);
+    const minutes = Math.floor((this.elapsedMigrationSeconds % 3600) / 60);
+    const seconds = this.elapsedMigrationSeconds % 60;
+    return [hours, minutes, seconds].map((part) => String(part).padStart(2, '0')).join(':');
+  }
+
+  private startMigrationTimer(): void {
+    this.stopMigrationTimer();
+    this.migrationStartedAt = Date.now();
+    this.elapsedMigrationSeconds = 0;
+    this.migrationTimer = setInterval(() => {
+      this.elapsedMigrationSeconds = Math.floor((Date.now() - this.migrationStartedAt) / 1000);
+      this.cdr.detectChanges();
+    }, 1000);
+  }
+
+  private stopMigrationTimer(): void {
+    if (this.migrationTimer) {
+      clearInterval(this.migrationTimer);
+      this.migrationTimer = null;
+      this.elapsedMigrationSeconds = Math.floor((Date.now() - this.migrationStartedAt) / 1000);
+    }
   }
 
   showMigrationInstructions() {
@@ -1712,6 +2070,7 @@ export class DefaultComponent implements OnInit {
     this.currentStep = 2;
     window.scrollTo({ top: 0, behavior: 'smooth' });
     this.cdr.detectChanges();
+    this.router.navigate(['/data-validation']);
   }
 
   getDynamicSequenceWarning(): string | null {

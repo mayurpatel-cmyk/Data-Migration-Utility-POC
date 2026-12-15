@@ -1,4 +1,5 @@
-<div class="auth-main d-flex align-items-center justify-content-center min-vh-100 position-relative overflow-hidden">
+<main class="auth-main">
+  <a class="skip-link" href="#login-form">Skip to sign in</a>
 
   <div class="auth-bg">
     <div class="bg-gradient-mesh"></div>
@@ -76,19 +77,46 @@
     </div>
   </div>
 
-  <div class="card auth-card shadow-lg border-0 rounded-4 position-relative z-1 animate__animated animate__fadeInUp">
-    <div class="card-body p-5">
+  <div class="auth-layout">
+    <section class="auth-story" aria-label="SureShift migration workflow">
+      <img src="assets/images/gemini-svg.svg" alt="SureShift" class="auth-story-logo" />
+      <h1>Every record has a route.</h1>
+      <p>Bring CRM and spreadsheet data together, with a clear path from connection to completion.</p>
+      <div class="auth-route" aria-label="Connect, map, validate, and migrate">
+        <span class="auth-route-line" aria-hidden="true"></span>
+        <div class="auth-route-stop auth-route-source">
+          <span class="auth-route-node" aria-hidden="true"></span>
+          <span>Connect</span>
+        </div>
+        <div class="auth-route-stop auth-route-map">
+          <span class="auth-route-node" aria-hidden="true"></span>
+          <span>Map</span>
+        </div>
+        <div class="auth-route-stop auth-route-check">
+          <span class="auth-route-node" aria-hidden="true"></span>
+          <span>Validate</span>
+        </div>
+        <div class="auth-route-stop auth-route-done">
+          <span class="auth-route-node" aria-hidden="true"></span>
+          <span>Migrate</span>
+        </div>
+      </div>
+      <div class="auth-story-foot">
+        <i class="feather icon-shield" aria-hidden="true"></i>
+        <span>Secure CRM connections and clear migration history</span>
+      </div>
+    </section>
+
+    <div class="card auth-card">
+      <div class="card-body">
       
-      <form (ngSubmit)="onSubmit($event)">
-        <!-- Logo -->
+      <form id="login-form" (ngSubmit)="onSubmit($event)">
         <div class="text-center mb-4 pb-2">
-          <img src="assets/images/gemini-svg.svg" alt="App Logo" class="auth-logo mb-3" />
-          
-          <h3 class="fw-bold text-dark mb-1">
+          <h2 class="fw-bold text-dark mb-1">
             @if (isForgotPasswordMode()) { Reset Password }
             @else if (isSignUpMode()) { Create Account }
             @else { Welcome Back }
-          </h3>
+          </h2>
           <p class="text-muted small">
             @if (isForgotPasswordMode()) { Enter your email to receive a secure reset link }
             @else if (isSignUpMode()) { Sign up to begin your seamless data migration }
@@ -143,7 +171,7 @@
                 class="btn password-toggle-btn position-absolute top-50 end-0 translate-middle-y me-2 p-0 border-0 bg-transparent"
                 (click)="togglePasswordVisibility()"
                 [attr.aria-label]="showPassword() ? 'Hide password' : 'Show password'"
-                tabindex="-1">
+                >
                 @if (showPassword()) {
                   <svg xmlns="http://www.w3.org/2000/svg" width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
                     <path d="M17.94 17.94A10.07 10.07 0 0 1 12 20c-7 0-11-8-11-8a18.45 18.45 0 0 1 5.06-5.94M9.9 4.24A9.12 9.12 0 0 1 12 4c7 0 11 8 11 8a18.5 18.5 0 0 1-2.16 3.19m-6.72-1.07a3 3 0 1 1-4.24-4.24"></path>
@@ -160,9 +188,9 @@
 
             @if (!isSignUpMode()) {
               <div class="d-flex justify-content-end mb-4">
-                <a href="javascript:void(0)" (click)="isForgotPasswordMode.set(true); isSignUpMode.set(false);" class="text-decoration-none small fw-bold text-primary hover-link">
+                <button type="button" (click)="isForgotPasswordMode.set(true); isSignUpMode.set(false);" class="auth-link">
                   Forgot Password?
-                </a>
+                </button>
               </div>
             }
           }
@@ -204,4 +232,5 @@
       </form>
     </div>
   </div>
-</div>
+  </div>
+</main>

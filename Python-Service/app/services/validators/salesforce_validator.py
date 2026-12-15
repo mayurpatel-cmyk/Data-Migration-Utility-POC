@@ -1,5 +1,6 @@
 import pandas as pd
 import numpy as np
+import numbers
 import pycountry
 from collections import defaultdict
 from app.utils.constants import is_valid_email
@@ -12,6 +13,19 @@ class SalesforceValidator:
             self.SF_STATE_MAP_BY_COUNTRY,
             self.SF_STATE_NAME_MAP_BY_COUNTRY,
         ) = self._build_iso_maps()
+
+    @staticmethod
+    def _whole_number_to_text(v):
+        """Whole-number numerics (ints, or floats created by pandas null-upcasting, e.g. 5.3e13) -> exact integer
+        text, so a numeric source id (Zendesk) lands in a Text field as '53466981662481', never '...81.0'.
+        Nulls and non-whole values are returned untouched."""
+        if v is None or isinstance(v, bool):
+            return v
+        if isinstance(v, numbers.Integral):
+            return str(int(v))
+        if isinstance(v, float):
+            return str(int(v)) if v == v and v.is_integer() else v
+        return v
 
     def _build_iso_maps(self):
         """
@@ -61,7 +75,7 @@ class SalesforceValidator:
         for m in mappings:
             sf_f = (m.get('sfField', m.get('targetField')) or '').lower()
             if sf_f.endswith('countrycode') or (sf_f.endswith('country') and sf_f != sf_field_being_processed.lower()):
-                return m.get('csvField')
+                return m.get('csvField') or m.get('sourceField')
         return None
 
     def validate(self, records: list, mappings: list, dedupe_key: str, target_rules: dict, date_format: str = "") -> dict:
@@ -94,7 +108,7 @@ class SalesforceValidator:
         country_code_col_by_prefix = self._resolve_country_columns(mappings)
 
         for mapping in mappings:
-            csv_col = mapping.get('csvField')
+            csv_col = mapping.get('csvField') or mapping.get('sourceField')
             sf_field = mapping.get('sfField', mapping.get('targetField'))  # Adapted for new mappings schema
 
             if csv_col not in df.columns or not sf_field:
@@ -106,6 +120,10 @@ class SalesforceValidator:
 
             field_rules = sf_rules.get(sf_field, {})
             sf_type = field_rules.get('type', mapping.get('type', 'string'))
+
+            if sf_type in ('string', 'textarea'):
+                # numeric source (e.g. Zendesk id) -> text target: normalize before empty/duplicate/length checks
+                df[csv_col] = df[csv_col].map(self._whole_number_to_text)
 
             str_col = df[csv_col].astype(str).str.strip().str.lower()
             is_empty = df[csv_col].isna() | (str_col == '') | (str_col == '<na>') | (str_col == 'nat')
@@ -123,7 +141,7 @@ class SalesforceValidator:
                 invalid_duplicates = is_col_duplicate & ~is_empty
 
                 if invalid_duplicates.any():
-                    df.loc[invalid_duplicates, '_errors'] += f"[{csv_col}: Duplicate value found inside the CSV. This field must be Unique.] "
+                    df.loc[invalid_duplicates, '_errors'] += f"[{csv_col}: Duplicate value found inside the source. This field must be Unique.] "
                     valid_mask &= ~invalid_duplicates
 
             is_calculated = field_rules.get('calculated', False)
@@ -198,7 +216,7 @@ class SalesforceValidator:
 
                 if field_rules.get('controllerName') and field_rules.get('dependentValues'):
                     controller_sf_name = field_rules.get('controllerName')
-                    controller_csv_col = next((m.get('csvField') for m in mappings if m.get('sfField') == controller_sf_name), None)
+                    controller_csv_col = next(((m.get('csvField') or m.get('sourceField')) for m in mappings if m.get('sfField') == controller_sf_name), None)
 
                     if controller_csv_col and controller_csv_col in df.columns:
                         dep_map = field_rules.get('dependentValues')
@@ -305,6 +323,12 @@ class SalesforceValidator:
                 valid_mask &= ~is_invalid
 
             elif sf_type in ['id', 'reference']:
+                # The value is not a Salesforce Id yet when (a) the source is another CRM whose parent ids are swapped for
+                # the new Salesforce Ids at migration time (deferReferenceCheck), or (b) the parent is matched by an
+                # external-id / business key instead of the Id (relationalExtIdField). Format check does not apply.
+                _rel_key = str(mapping.get('relationalExtIdField') or '').strip().lower()
+                if mapping.get('deferReferenceCheck') or (_rel_key and _rel_key != 'id'):
+                    continue
                 df.loc[~is_empty, csv_col] = df.loc[~is_empty, csv_col].astype(str).str.strip()
                 is_invalid_id = ~(df[csv_col].astype(str).str.len().isin([15, 18]) & df[csv_col].astype(str).str.isalnum()) & ~is_empty
 
@@ -352,7 +376,7 @@ class SalesforceValidator:
             for suffix in ('countrycode', 'country'):
                 if sf_f.endswith(suffix):
                     prefix = sf_f[: -len(suffix)]
-                    result[prefix] = m.get('csvField')
+                    result[prefix] = m.get('csvField') or m.get('sourceField')
                     break
         return result
 

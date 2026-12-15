@@ -1,12 +1,8 @@
-<nav class="">
+<nav aria-label="Primary">
   <div class="navbar-wrapper">
     <div class="m-header">
-      <a [routerLink]="['/default/']" class="b-brand">
-        @if (themeMode === 'compact') {
-          <img src="assets/images/Logo-small.svg" alt="small-menu-logo" class="logo logo-sm" />
-        } @else {
-          <img src="assets/images/logo.svg" alt="logo" class="logo logo-lg" />
-        }
+      <a [routerLink]="['/connection']" class="b-brand" aria-label="SureShift, go to connections">
+        <img src="assets/images/gemini-svg.svg" alt="SureShift" class="logo logo-lg" />
       </a>
     </div>
     <app-nav-content (NavCollapsedMob)="navCollapseMob()" (SubmenuCollapse)="navSubmenuCollapse()" class="scroll-div w-100 compact" />

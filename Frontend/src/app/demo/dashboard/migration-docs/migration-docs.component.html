@@ -1,601 +1,471 @@
-<style>
-  /* Sidebar Navigation Styles */
-  .docs-sidebar .nav-link {
-    color: #495057;
-    font-weight: 600;
-    padding: 0.75rem 1.25rem;
-    border-radius: 0.5rem;
-    transition: all 0.2s ease;
-    margin-bottom: 0.5rem;
-    display: flex;
-    align-items: center;
-    gap: 10px;
-    border: 1px solid transparent;
-  }
-  .docs-sidebar .nav-link:hover {
-    background-color: #f8f9fa;
-    color: #0d6efd;
-    border-color: #dee2e6;
-    transform: translateX(3px);
-  }
-  .docs-sidebar .nav-link.active {
-    background-color: #f0f7ff !important;
-    color: #0d6efd !important;
-    border-color: #cce3ff;
-  }
-  /* Sidebar nav items are real <button> elements now (keyboard-accessible),
-     styled to look identical to the old <a> version. */
-  .docs-sidebar-nav .nav-link {
-    background: none;
-    width: 100%;
-    text-align: left;
-  }
-  .docs-sidebar-nav .nav-link:focus-visible {
-    outline: 2px solid #0d6efd;
-    outline-offset: 2px;
-  }
-  
-  .step-number {
-    display: flex;
-    align-items: center;
-    justify-content: center;
-    width: 35px;
-    height: 35px;
-    border-radius: 50%;
-    background-color: #e7f1ff;
-    color: #0d6efd;
-    font-weight: bold;
-    flex-shrink: 0;
-  }
-  
-  .doc-section {
-    animation: fadeIn 0.4s ease-in-out;
-  }
-  
-  @keyframes fadeIn {
-    from { opacity: 0; transform: translateY(10px); }
-    to { opacity: 1; transform: translateY(0); }
-  }
+@if (isPrinting) {
+  <main class="guide-print">
+    <header class="print-header">
+      <p class="eyebrow">SURESHIFT USER GUIDE</p>
+      <h1>CRM migration guide</h1>
+      <p>Plan, validate, migrate, and recover data across Salesforce, Zoho CRM, Zendesk, and HubSpot.</p>
+    </header>
 
-  /* --- PDF & PRINT STYLES --- */
-  @media print {
-    /* Hide UI elements that shouldn't be in the PDF */
-    .docs-sidebar, .pdf-hide-btn, .breadcrumb-container {
-      display: none !important;
-    }
-    /* Force content to take full width of the PDF page */
-    .col-lg-9, .col-md-8 {
-      width: 100% !important;
-      max-width: 100% !important;
-      flex: 0 0 100% !important;
-    }
-    /* Remove card borders and shadows for clean paper look */
-    .card {
-      border: none !important;
-      box-shadow: none !important;
-    }
-    body {
-      background-color: #ffffff !important;
-    }
-    /* Ensure page breaks don't cut off headers */
-    .doc-section {
-      page-break-inside: avoid;
-      margin-bottom: 2rem !important;
-    }
-  }
-</style>
+    <section>
+      <h2>Migration workflow</h2>
+      @for (step of workflowSteps; track step.id) {
+        <article class="print-card">
+          <h3>{{ step.title }}</h3>
+          <p>{{ step.summary }}</p>
+          <ul>
+            @for (action of step.actions; track action) {
+              <li>{{ action }}</li>
+            }
+          </ul>
+          @if (step.caution) {
+            <p><strong>Important:</strong> {{ step.caution }}</p>
+          }
+        </article>
+      }
+    </section>
 
-<div class="row mb-3">
-  <div class="col-sm-12">
-    <div class="d-flex flex-wrap justify-content-between align-items-center bg-white p-3 rounded shadow-sm border">
-      <div>
-        <h4 class="mb-1 fw-bold text-primary">Migration Documentation</h4>
-        <p class="text-muted small mb-0">Technical specifications, user guides, and CRM configuration requirements.</p>
+    <section>
+      <h2>Feature reference</h2>
+      @for (feature of featureCards; track feature.title) {
+        <article class="print-card">
+          <h3>{{ feature.title }}</h3>
+          <p>{{ feature.summary }}</p>
+          <ul>
+            @for (detail of feature.details; track detail) {
+              <li>{{ detail }}</li>
+            }
+          </ul>
+        </article>
+      }
+    </section>
+
+    <section>
+      <h2>CRM quick reference</h2>
+      @for (crm of crmNames; track crm) {
+        <article class="print-card">
+          <h3>{{ crmProfiles[crm].name }}</h3>
+          <p><strong>Query:</strong> {{ crmProfiles[crm].query }}</p>
+          <p><strong>Matching:</strong> {{ crmProfiles[crm].keyField }}</p>
+          <p><strong>Files:</strong> {{ crmProfiles[crm].fileSupport }}</p>
+          <ul>
+            @for (limit of crmProfiles[crm].limits; track limit) {
+              <li>{{ limit }}</li>
+            }
+          </ul>
+        </article>
+      }
+    </section>
+
+    <section>
+      <h2>Prepare your data</h2>
+      <ul>
+        @for (tip of dataPrepTips; track tip.title) {
+          <li><strong>{{ tip.title }}:</strong> {{ tip.description }}</li>
+        }
+      </ul>
+    </section>
+
+    <section>
+      <h2>Run recovery and storage</h2>
+      <p>Resume unsettled work from its saved run ID. Retry failed rows from a completed run. Restart replays the saved configuration and can create duplicates. Recovery verifies the connected source and target organizations.</p>
+      <p>Validation staging is swept hourly after seven days by default. Run databases and cross-run ID maps have no default age-based cleanup; keep them on persistent storage and define an explicit retention policy.</p>
+    </section>
+  </main>
+} @else {
+  <div class="migration-guide">
+    <header class="guide-header">
+      <div class="guide-title">
+        <span class="guide-kicker">SURESHIFT HELP CENTER</span>
+        <h1>Migration guide</h1>
+        <p>Practical guidance for planning, validating, migrating, and recovering your CRM data.</p>
       </div>
-      
-      <div class="mt-3 mt-sm-0 d-flex gap-2">
-        <!-- <button class="btn btn-outline-primary bg-white shadow-sm d-flex align-items-center gap-2 rounded-pill px-3 pdf-hide-btn" 
-                (click)="downloadPDF()">
-          <i class="feather icon-download"></i> Save as PDF
+      <div class="guide-header-actions">
+        <!-- <button type="button" class="guide-button guide-button-secondary" (click)="downloadPDF()">
+          Print / Save PDF
         </button> -->
-        <span class="badge bg-primary-subtle text-primary border border-primary-subtle py-2 px-3 rounded-pill d-none d-sm-flex align-items-center gap-2">
-          <i class="feather icon-book-open"></i> Resource Center
-        </span>
+        <span class="guide-chip">Salesforce · Zoho · Zendesk · HubSpot</span>
       </div>
+    </header>
 
+    @if (printError) {
+      <p class="guide-alert guide-alert-warning" role="alert">{{ printError }}</p>
+    }
+
+    <section class="guide-search" aria-label="Search the migration guide">
+      <label for="guide-search-input">Search this guide</label>
+      <div class="guide-search-control">
+        <input
+          id="guide-search-input"
+          type="search"
+          placeholder="Try “resume”, “picklist”, “HubSpot files”…"
+          [value]="searchTerm"
+          (input)="updateSearch($event)"
+          autocomplete="off"
+        />
+        @if (searchTerm) {
+          <button type="button" class="guide-clear-search" (click)="searchTerm = ''" aria-label="Clear search">Clear</button>
+        }
+      </div>
+      @if (searchTerm.length > 1) {
+        <div class="guide-search-results" aria-live="polite">
+          @if (searchResults.length) {
+            <p class="guide-search-caption">{{ searchResults.length }} matching topics</p>
+            @for (result of searchResults; track result.title) {
+              <button type="button" class="guide-search-result" (click)="openSearchResult(result)">
+                <span>{{ result.title }}</span>
+                <small>{{ result.summary }}</small>
+              </button>
+            }
+          } @else {
+            <p class="guide-search-empty">No topics match that search. Try a CRM name, feature, or error keyword.</p>
+          }
+        </div>
+      }
+    </section>
+
+    <div class="guide-layout">
+      <aside class="guide-sidebar">
+        <nav aria-label="Migration guide sections">
+          @for (item of navigation; track item.id) {
+            <button
+              type="button"
+              class="guide-nav-item"
+              [class.is-active]="activeTab === item.id"
+              [attr.aria-current]="activeTab === item.id ? 'page' : null"
+              (click)="setActiveTab(item.id)"
+            >
+              <span>{{ item.label }}</span>
+              <small>{{ item.description }}</small>
+            </button>
+          }
+        </nav>
+        <div class="guide-progress">
+          <div class="guide-progress-heading">
+            <span>Workflow checklist</span>
+            <strong>{{ progressCount }}/{{ workflowSteps.length }}</strong>
+          </div>
+          <div
+            class="guide-progress-track"
+            role="progressbar"
+            [attr.aria-valuenow]="progressPercent"
+            aria-valuemin="0"
+            aria-valuemax="100"
+            aria-label="Migration workflow checklist progress"
+          >
+            <span [style.width.%]="progressPercent"></span>
+          </div>
+          <small>Checklist progress stays in this page while it is open.</small>
+        </div>
+      </aside>
+
+      <main class="guide-content">
+        @if (activeTab === 'overview') {
+          <section class="guide-panel">
+            <div class="panel-heading">
+              <div>
+                <span class="guide-kicker">START HERE</span>
+                <h2>Build your migration plan</h2>
+                <p>Choose a source and target to see the right starting steps and pair-specific guidance.</p>
+              </div>
+            </div>
+
+            <div class="pathway-selector">
+              <label>
+                <span>Source</span>
+                <select [value]="sourceChoice" (change)="selectSource($event)">
+                  <option value="csv">CSV / XLSX file</option>
+                  @for (crm of crmNames; track crm) {
+                    <option [value]="crm">{{ crmProfiles[crm].name }}</option>
+                  }
+                </select>
+              </label>
+              <span class="pathway-arrow" aria-hidden="true">to</span>
+              <label>
+                <span>Target</span>
+                <select [value]="targetCrm" (change)="selectTarget($event)">
+                  @for (crm of crmNames; track crm) {
+                    <option [value]="crm">{{ crmProfiles[crm].name }}</option>
+                  }
+                </select>
+              </label>
+            </div>
+
+            <div class="pathway-summary">
+              <div class="summary-label">Your selected path</div>
+              <h3>{{ sourceLabel }} <span aria-hidden="true">→</span> {{ targetLabel }}</h3>
+              <ul>
+                @for (note of pathwayNotes; track note) {
+                  <li>{{ note }}</li>
+                }
+              </ul>
+              @if (selectedSourceProfile) {
+                <p class="pathway-query"><strong>Source query format:</strong> {{ selectedSourceProfile.query }}</p>
+              }
+            </div>
+
+            <div class="guide-callout guide-callout-blue">
+              <strong>Recommended next step</strong>
+              <p>Follow the workflow checklist. Start with a small, representative sample, verify mappings and target results, then scale up.</p>
+              <button type="button" class="guide-button guide-button-primary" (click)="setActiveTab('workflow')">Open the migration workflow</button>
+            </div>
+
+            <div class="quick-link-grid">
+              @for (item of navigation.slice(1, 7); track item.id) {
+                <button type="button" class="quick-link-card" (click)="setActiveTab(item.id)">
+                  <span>{{ item.label }}</span>
+                  <small>{{ item.description }}</small>
+                  <b aria-hidden="true">Explore</b>
+                </button>
+              }
+            </div>
+          </section>
+        }
+
+        @if (activeTab === 'workflow') {
+          <section class="guide-panel">
+            <div class="panel-heading">
+              <div>
+                <span class="guide-kicker">STEP-BY-STEP</span>
+                <h2>Your migration workflow</h2>
+                <p>Use this checklist to prepare the job, validate data, run it, and confirm the outcome.</p>
+              </div>
+              <button type="button" class="guide-text-button" (click)="resetChecklist()" [disabled]="!progressCount">Reset checklist</button>
+            </div>
+
+            <div class="workflow-progress">
+              <div class="guide-progress-track">
+                <span [style.width.%]="progressPercent"></span>
+              </div>
+              <strong>{{ progressPercent }}% complete</strong>
+            </div>
+
+            @for (step of workflowSteps; track step.id; let index = $index) {
+            <article class="workflow-card">
+              <div class="workflow-card-top">
+                <span class="workflow-number">{{ index + 1 }}</span>
+                <div>
+                  <h3>{{ step.title }}</h3>
+                  <p>{{ step.summary }}</p>
+                </div>
+                <label class="step-done">
+                  <input type="checkbox" [checked]="isStepComplete(step.id)" (change)="toggleStep(step.id, $event)" />
+                  <span>Done</span>
+                </label>
+              </div>
+              <ul class="guide-list">
+                @for (action of step.actions; track action) {
+                  <li>{{ action }}</li>
+                }
+              </ul>
+              @if (step.caution) {
+                <p class="guide-callout guide-callout-amber"><strong>Keep in mind:</strong> {{ step.caution }}</p>
+              }
+            </article>
+            }
+          </section>
+        }
+
+        @if (activeTab === 'features') {
+          <section class="guide-panel">
+            <div class="panel-heading">
+              <div>
+                <span class="guide-kicker">FEATURE REFERENCE</span>
+                <h2>What SureShift can do</h2>
+                <p>Browse implemented capabilities and the important behavior or limits to know before using them.</p>
+              </div>
+            </div>
+            <div class="category-filters" aria-label="Filter features by category">
+              @for (category of featureCategories; track category) {
+                <button
+                  type="button"
+                  [class.is-selected]="activeCategory === category"
+                  (click)="setCategory(category)"
+                >{{ category }}</button>
+              }
+            </div>
+            @if (filteredFeatures.length) {
+              <div class="feature-grid">
+                @for (feature of filteredFeatures; track feature.title) {
+                  <article class="feature-card">
+                    <div class="feature-card-heading">
+                      <span class="feature-category">{{ feature.category }}</span>
+                      <h3>{{ feature.title }}</h3>
+                    </div>
+                    <p>{{ feature.summary }}</p>
+                    <ul class="guide-list">
+                      @for (detail of feature.details; track detail) {
+                        <li>{{ detail }}</li>
+                      }
+                    </ul>
+                  </article>
+                }
+              </div>
+            } @else {
+              <div class="guide-empty-state">No feature matches the current search and category. Clear the search or choose “All”.</div>
+            }
+          </section>
+        }
+
+        @if (activeTab === 'crms') {
+          <section class="guide-panel">
+            <div class="panel-heading">
+              <div>
+                <span class="guide-kicker">CRM QUICK REFERENCE</span>
+                <h2>Know your source and target</h2>
+                <p>CRM behavior varies. Select a platform to review query format, match-key guidance, write behavior, and file notes.</p>
+              </div>
+            </div>
+            <div class="crm-picker" role="group" aria-label="Choose a CRM">
+              @for (crm of crmNames; track crm) {
+                <button type="button" [class.is-selected]="selectedCrm === crm" (click)="selectCrm(crm)">
+                  {{ crmProfiles[crm].name }}
+                </button>
+              }
+            </div>
+            <article class="crm-profile">
+              <span class="guide-kicker">PLATFORM NOTES</span>
+              <h3>{{ crmProfiles[selectedCrm].name }}</h3>
+              <dl class="crm-facts">
+                <div><dt>Query format</dt><dd>{{ crmProfiles[selectedCrm].query }}</dd></div>
+                <div><dt>Match key</dt><dd>{{ crmProfiles[selectedCrm].keyField }}</dd></div>
+                <div><dt>Update behavior</dt><dd>{{ crmProfiles[selectedCrm].writeBehavior }}</dd></div>
+                <div><dt>Files and attachments</dt><dd>{{ crmProfiles[selectedCrm].fileSupport }}</dd></div>
+              </dl>
+              <h4>Important limits and checks</h4>
+              <ul class="guide-list">
+                @for (limit of crmProfiles[selectedCrm].limits; track limit) {
+                  <li>{{ limit }}</li>
+                }
+              </ul>
+              <p class="guide-callout guide-callout-blue">Connection permissions, object support, API quotas, and file limits can vary by CRM account. Confirm them in the CRM and review SureShift's precheck and reports.</p>
+            </article>
+          </section>
+        }
+
+        @if (activeTab === 'dataprep') {
+          <section class="guide-panel">
+            <div class="panel-heading">
+              <div>
+                <span class="guide-kicker">BEFORE VALIDATION</span>
+                <h2>Prepare your data</h2>
+                <p>Resolve these common causes of validation failures before starting a large migration.</p>
+              </div>
+            </div>
+            <div class="prep-list">
+              @for (tip of dataPrepTips; track tip.title; let index = $index) {
+                <article class="prep-item">
+                  <span>{{ index + 1 }}</span>
+                  <div><h3>{{ tip.title }}</h3><p>{{ tip.description }}</p></div>
+                </article>
+              }
+            </div>
+            <div class="guide-callout guide-callout-amber">
+              <strong>Test with representative records</strong>
+              <p>Include examples with empty values, relationships, picklists, long IDs, and boundary dates. A small successful test is safer than relying on a large run to reveal mapping issues.</p>
+            </div>
+          </section>
+        }
+
+        @if (activeTab === 'recovery') {
+          <section class="guide-panel">
+            <div class="panel-heading">
+              <div>
+                <span class="guide-kicker">WHEN A RUN STOPS</span>
+                <h2>Recover without starting over</h2>
+                <p>Keep the run ID and persistent backend run storage available. Select the action that matches the run state.</p>
+              </div>
+            </div>
+            <div class="recovery-grid">
+              <article class="recovery-card">
+                <span class="recovery-mode">Resume</span>
+                <h3>Continue unsettled work</h3>
+                <p>Use after a connection loss, cancellation, quota pause, or recoverable service interruption. Resume continues from saved checkpoints without re-extracting frozen jobs.</p>
+              </article>
+              <article class="recovery-card">
+                <span class="recovery-mode">Retry failed</span>
+                <h3>Retry selected failures</h3>
+                <p>Review failure groups, correct or bulk-update values, then requeue the rows you want to retry. Retry failed creates a child run for a completed run.</p>
+              </article>
+              <article class="recovery-card recovery-card-warning">
+                <span class="recovery-mode">Restart</span>
+                <h3>Replay from the beginning</h3>
+                <p>Use only when a full replay is intended. It can duplicate rows already created and requires duplicate acknowledgment.</p>
+              </article>
+              <article class="recovery-card">
+                <span class="recovery-mode">Cancel</span>
+                <h3>Stop at a safe boundary</h3>
+                <p>Cancellation is requested at a migration segment boundary. Inspect the saved run before deciding whether to resume or retry.</p>
+              </article>
+            </div>
+            <div class="guide-callout guide-callout-blue">
+              <strong>Organization and storage checks</strong>
+              <ul>
+                <li>Recovery verifies the current source and target CRM organization against the run.</li>
+                <li>Eligible colleagues may recover a run only when connected to the same organization pair.</li>
+                <li>Run databases are local SQLite files with no default age-based cleanup. Persist and back them up according to your recovery policy.</li>
+                <li>File migration has separate checkpoints; successfully copied file IDs are skipped on resume.</li>
+              </ul>
+            </div>
+          </section>
+        }
+
+        @if (activeTab === 'faq') {
+          <section class="guide-panel">
+            <div class="panel-heading">
+              <div>
+                <span class="guide-kicker">HELP & TROUBLESHOOTING</span>
+                <h2>Common questions</h2>
+                <p>Use the search box above to filter these answers by CRM, feature, or error.</p>
+              </div>
+            </div>
+            <div class="faq-list">
+              @for (item of filteredQuestions; track item.question) {
+                <details class="faq-item">
+                  <summary>{{ item.question }}</summary>
+                  <p>{{ item.answer }}</p>
+                </details>
+              } @empty {
+                <div class="guide-empty-state">No answer matches that search. Try a different keyword.</div>
+              }
+            </div>
+          </section>
+        }
+
+        @if (activeTab === 'technical') {
+          <section class="guide-panel">
+            <div class="panel-heading">
+              <div>
+                <span class="guide-kicker">FOR ADMINS & OPERATORS</span>
+                <h2>Storage and system requirements</h2>
+                <p>These are operational starting points, not production capacity guarantees. Load-test with representative records and files.</p>
+              </div>
+            </div>
+            <div class="requirements-grid">
+              <article><span>Backend</span><strong>Python 3.11</strong><p>FastAPI service; keep storage writable.</p></article>
+              <article><span>Frontend</span><strong>Node.js 20</strong><p>Angular 21 application.</p></article>
+              <article><span>AI mapping</span><strong>Ollama optional</strong><p>Embedding suggestions require the configured local Ollama model; basic matching still works without it.</p></article>
+              <article><span>Connectivity</span><strong>HTTPS + WebSockets</strong><p>Allow CRM/Supabase outbound traffic and WebSocket upgrades for migration and live validation.</p></article>
+            </div>
+            <h3 class="guide-subheading">Keep these backend paths persistent</h3>
+            <div class="storage-table-wrap">
+              <table class="storage-table">
+                <thead><tr><th>State</th><th>Default location</th><th>Retention and purpose</th></tr></thead>
+                <tbody>
+                  <tr><td>Validation staging</td><td><code>SureShift_staging_databases</code></td><td>SQLite validation sessions; hourly cleanup after seven days by default.</td></tr>
+                  <tr><td>Migration runs</td><td><code>SureShift_staging_databases/runs</code></td><td>Run checkpoints; no default age-based cleanup. Override with <code>SURESHIFT_RUNS_DIR</code>.</td></tr>
+                  <tr><td>Cross-run ID maps</td><td><code>SureShift_id_maps</code></td><td>Relationship mappings used by later runs; no default cleanup.</td></tr>
+                  <tr><td>Pending reports</td><td><code>pending_reports</code></td><td>Local spool for report uploads awaiting Supabase; override with <code>REPORT_SPOOL_DIR</code>.</td></tr>
+                </tbody>
+              </table>
+            </div>
+            <div class="guide-callout guide-callout-amber">
+              <strong>Disk and capacity</strong>
+              <p>Run checkpoints need writable disk space. A default 200 MB free-space guard prevents another segment from being sent when the check succeeds; free-space query failures cannot enforce the guard. File transfers also use temporary local disk, and extracted records can use substantial memory. Monitor run and temp volumes independently.</p>
+            </div>
+            <p class="guide-source-note">For deployment configuration, environment variables, API payloads, and full schema details, refer to the SureShift_Migration documentation set maintained with the application.</p>
+          </section>
+        }
+      </main>
     </div>
   </div>
-</div>
-
-<div class="row">
-  <div class="col-lg-3 col-md-4 mb-4 docs-sidebar">
-    <div class="bg-white rounded shadow-sm border p-3 sticky-top docs-sidebar-nav" style="top: 20px;" role="tablist" aria-label="Documentation sections">
-      <h6 class="text-uppercase text-muted fw-bold small mb-3 px-2">Getting Started</h6>
-      <button type="button" id="tab-overview" role="tab" [attr.aria-selected]="activeTab === 'overview' && !isPrinting" aria-controls="panel-overview"
-              class="nav-link cursor-pointer" [class.active]="activeTab === 'overview' && !isPrinting" (click)="setActiveTab('overview')">
-        <i class="feather icon-compass"></i> Overview & How to Use
-      </button>
-      <button type="button" id="tab-specs" role="tab" [attr.aria-selected]="activeTab === 'specs' && !isPrinting" aria-controls="panel-specs"
-              class="nav-link cursor-pointer" [class.active]="activeTab === 'specs' && !isPrinting" (click)="setActiveTab('specs')">
-        <i class="feather icon-cpu"></i> Technical Specs
-      </button>
-
-      <h6 class="text-uppercase text-muted fw-bold small mt-4 mb-3 px-2">CRM Configurations</h6>
-      <button type="button" id="tab-salesforce" role="tab" [attr.aria-selected]="activeTab === 'salesforce' && !isPrinting" aria-controls="panel-salesforce"
-              class="nav-link cursor-pointer" [class.active]="activeTab === 'salesforce' && !isPrinting" (click)="setActiveTab('salesforce')">
-        <i class="feather icon-cloud"></i> Salesforce
-      </button>
-      <button type="button" id="tab-zendesk" role="tab" [attr.aria-selected]="activeTab === 'zendesk' && !isPrinting" aria-controls="panel-zendesk"
-              class="nav-link cursor-pointer" [class.active]="activeTab === 'zendesk' && !isPrinting" (click)="setActiveTab('zendesk')">
-        <i class="feather icon-headphones"></i> Zendesk
-      </button>
-      <button type="button" id="tab-hubspot" role="tab" [attr.aria-selected]="activeTab === 'hubspot' && !isPrinting" aria-controls="panel-hubspot"
-              class="nav-link cursor-pointer" [class.active]="activeTab === 'hubspot' && !isPrinting" (click)="setActiveTab('hubspot')">
-        <i class="feather icon-share-2"></i> HubSpot
-      </button>
-      <button type="button" id="tab-zoho" role="tab" [attr.aria-selected]="activeTab === 'zoho' && !isPrinting" aria-controls="panel-zoho"
-              class="nav-link cursor-pointer" [class.active]="activeTab === 'zoho' && !isPrinting" (click)="setActiveTab('zoho')">
-        <i class="feather icon-layout"></i> Zoho CRM
-      </button>
-
-      <h6 class="text-uppercase text-muted fw-bold small mt-4 mb-3 px-2">Support & Guides</h6>
-      <button type="button" id="tab-dataprep" role="tab" [attr.aria-selected]="activeTab === 'dataprep' && !isPrinting" aria-controls="panel-dataprep"
-              class="nav-link cursor-pointer" [class.active]="activeTab === 'dataprep' && !isPrinting" (click)="setActiveTab('dataprep')">
-        <i class="feather icon-file-text"></i> Data Preparation
-      </button>
-      <button type="button" id="tab-faq" role="tab" [attr.aria-selected]="activeTab === 'faq' && !isPrinting" aria-controls="panel-faq"
-              class="nav-link cursor-pointer" [class.active]="activeTab === 'faq' && !isPrinting" (click)="setActiveTab('faq')">
-        <i class="feather icon-help-circle"></i> Troubleshooting & FAQ
-      </button>
-    </div>
-  </div>
-
-  <div class="col-lg-9 col-md-8 mb-4">
-    <app-card cardTitle="Documentation Resources">
-
-      @if (activeTab === 'overview' || isPrinting) {
-      <div class="doc-section p-2" id="panel-overview" role="tabpanel" aria-labelledby="tab-overview" tabindex="0">
-        <h4 class="fw-bold text-dark mb-3">How to Use the Migration Engine</h4>
-        <p class="text-muted mb-4">Our platform provides two primary pathways for data migration: <strong>Direct API Sync</strong> (System-to-System) and <strong>CSV/Excel Upload</strong>. Follow these core steps to execute a successful migration.</p>
-
-        <div class="d-flex align-items-start gap-3 mb-4 mt-4">
-          <div class="step-number">1</div>
-          <div>
-            <h5 class="fw-bold mb-1 text-dark">Connect Your Systems</h5>
-            <p class="text-muted small">Navigate to the <strong>Connections</strong> tab. Authenticate both your Source (where data comes from) and Target (where data goes) CRMs using OAuth 2.0. You must have Admin privileges in both systems.</p>
-          </div>
-        </div>
-
-        <div class="d-flex align-items-start gap-3 mb-4">
-          <div class="step-number">2</div>
-          <div>
-            <h5 class="fw-bold mb-1 text-dark">Select a Migration Pathway</h5>
-            <p class="text-muted small">Choose between direct API integration or uploading a static CSV/Excel file. API integration allows you to write SQL/JSON queries to filter live data before moving it.</p>
-          </div>
-        </div>
-
-        <div class="d-flex align-items-start gap-3 mb-4">
-          <div class="step-number">3</div>
-          <div>
-            <h5 class="fw-bold mb-1 text-dark">Map Your Fields</h5>
-            <p class="text-muted small">Use the mapping interface to link Source columns to Target fields. Use the <strong>Auto-Map</strong> feature to save time. Ensure all fields marked with a red "Required" badge are mapped.</p>
-          </div>
-        </div>
-
-        <div class="d-flex align-items-start gap-3 mb-2">
-          <div class="step-number">4</div>
-          <div>
-            <h5 class="fw-bold mb-1 text-dark">Validate & Execute</h5>
-            <p class="text-muted small">Run the validation sequence. The engine will check your data against the Target CRM's strict schema rules without actually writing the data. Fix any errors in the grid, then click <strong>Run Job</strong> to push the live data.</p>
-          </div>
-        </div>
-
-        <div class="d-flex align-items-start gap-3 mb-2">
-          <div class="step-number">5</div>
-          <div>
-            <h5 class="fw-bold mb-1 text-dark">Fix & Re-Validate (No Re-Upload Needed)</h5>
-            <p class="text-muted small">If rows are flagged, correct them directly in the results grid and click <strong>Re-validate</strong> — the engine re-checks only the corrected rows against your original upload session. You don't need to start over from a fresh file upload.</p>
-          </div>
-        </div>
-        
-        @if (isPrinting) { <hr class="my-5"> }
-      </div>
-      }
-      @if (activeTab === 'dataprep' || isPrinting) {
-      <div class="doc-section p-2" id="panel-dataprep" role="tabpanel" aria-labelledby="tab-dataprep" tabindex="0">
-        <h4 class="fw-bold text-dark mb-3">Data Preparation Best Practices</h4>
-        <p class="text-muted mb-4">Ensure your CSV or Excel files are properly formatted before uploading to prevent validation errors and data corruption.</p>
-        
-        <ul class="list-group list-group-flush border rounded shadow-sm">
-          <li class="list-group-item bg-white py-3">
-            <h6 class="fw-bold text-dark mb-1"><i class="feather icon-calendar text-primary me-2"></i> Date & Time Formats</h6>
-            <p class="text-muted small mb-0">Use standard ISO 8601 formats. For dates, use <code>YYYY-MM-DD</code> (e.g., 2024-12-31). For DateTimes, use <code>YYYY-MM-DDTHH:MM:SSZ</code>. <em>Warning: Excel often silently changes your date formats; always double-check before exporting to CSV.</em></p>
-          </li>
-          <li class="list-group-item bg-white py-3">
-            <h6 class="fw-bold text-dark mb-1"><i class="feather icon-check-square text-success me-2"></i> Boolean (Checkbox) Fields</h6>
-            <p class="text-muted small mb-0">Use explicit true/false values. Accepted formats are usually <code>TRUE</code>/<code>FALSE</code>, <code>1</code>/<code>0</code>, or <code>Yes</code>/<code>No</code>.</p>
-          </li>
-          <li class="list-group-item bg-white py-3">
-            <h6 class="fw-bold text-dark mb-1"><i class="feather icon-list text-info me-2"></i> Picklists & Multi-Selects</h6>
-            <p class="text-muted small mb-0">Picklist values are <strong>case-sensitive</strong> and must exactly match the CRM's active options. For multi-select picklists, separate your values with a semicolon (<code>;</code>) and no spaces (e.g., <code>Apple;Banana;Orange</code>).</p>
-          </li>
-          <li class="list-group-item bg-white py-3">
-            <h6 class="fw-bold text-dark mb-1"><i class="feather icon-hash text-warning me-2"></i> Excel 15-Digit Limit (IDs)</h6>
-            <p class="text-muted small mb-0">Excel will automatically round numbers longer than 15 digits (like Salesforce 18-digit IDs), corrupting them. To prevent this, format the ID column as <strong>Text</strong> in Excel before pasting your IDs.</p>
-          </li>
-          <li class="list-group-item bg-white py-3">
-            <h6 class="fw-bold text-dark mb-1"><i class="feather icon-trash-2 text-secondary me-2"></i> "Null" and Empty Values</h6>
-            <p class="text-muted small mb-0">Don't worry if your Excel export contains words like <code>#N/A</code>, <code>null</code>, <code>NaN</code>, or <code>&lt;na&gt;</code>. Our Payload Builder automatically detects and scrubs these out so the literal word "null" isn't pushed to your CRM.</p>
-          </li>
-          <li class="list-group-item bg-white py-3">
-            <h6 class="fw-bold text-dark mb-1"><i class="feather icon-copy text-danger me-2"></i> Duplicate Key Values in One File</h6>
-            <p class="text-muted small mb-0">If your file has two or more rows with the same value in your Upsert/Update key field, only the <strong>last</strong> occurrence is sent — earlier duplicates are skipped and reported with a reason in your audit log, rather than being sent and letting the CRM's own (non-deterministic) duplicate handling decide. Dedupe your source data first if this isn't the behavior you want.</p>
-          </li>
-        </ul>
-
-        @if (isPrinting) { <hr class="my-5"> }
-      </div>
-      }
-
-      @if (activeTab === 'faq' || isPrinting) {
-      <div class="doc-section p-2" id="panel-faq" role="tabpanel" aria-labelledby="tab-faq" tabindex="0">
-        <h4 class="fw-bold text-dark mb-3">Troubleshooting & FAQ</h4>
-        <p class="text-muted mb-4">Common issues encountered during migration and how to resolve them.</p>
-
-        <div class="accordion shadow-sm" id="faqAccordion">
-          
-          <div class="accordion-item border-secondary-subtle">
-            <h2 class="accordion-header">
-              <button class="accordion-button fw-bold text-dark bg-light" type="button" data-bs-toggle="collapse" data-bs-target="#faq1">
-                Why did my records fail with a "Duplicate Record" error?
-              </button>
-            </h2>
-            <div id="faq1" class="accordion-collapse collapse show" data-bs-parent="#faqAccordion">
-              <div class="accordion-body text-muted small">
-                You are likely using <strong>Insert</strong> mode, and the CRM has identified that this record already exists (usually based on Email, Domain, or Name). To update existing records instead of failing, switch your migration mode to <strong>Upsert</strong> and map an External ID or Email as your Upsert Key.
-              </div>
-            </div>
-          </div>
-
-          <div class="accordion-item border-secondary-subtle">
-            <h2 class="accordion-header">
-              <button class="accordion-button collapsed fw-bold text-dark bg-light" type="button" data-bs-toggle="collapse" data-bs-target="#faq2">
-                What does "Missing Required Field" mean?
-              </button>
-            </h2>
-            <div id="faq2" class="accordion-collapse collapse" data-bs-parent="#faqAccordion">
-              <div class="accordion-body text-muted small">
-                Every CRM has strict rules for creating objects. For example, Salesforce requires a <code>LastName</code> to create a Contact. If you do not map a column from your CSV to that required CRM field, the system will block the migration to prevent corrupt data.
-              </div>
-            </div>
-          </div>
-
-          <div class="accordion-item border-secondary-subtle">
-            <h2 class="accordion-header">
-              <button class="accordion-button collapsed fw-bold text-dark bg-light" type="button" data-bs-toggle="collapse" data-bs-target="#faq5">
-                The migration seems to have paused or is moving slowly. Why?
-              </button>
-            </h2>
-            <div id="faq5" class="accordion-collapse collapse" data-bs-parent="#faqAccordion">
-              <div class="accordion-body text-muted small">
-                Every CRM has API rate limits (e.g., Zendesk only allows a certain number of requests per minute). Our Data Engine monitors this in real-time. If you hit a rate limit, the engine will safely <strong>pause itself</strong> (usually for 10 to 30 seconds) and automatically resume. No data is lost; just let it run!
-              </div>
-            </div>
-          </div>
-
-          <div class="accordion-item border-secondary-subtle">
-            <h2 class="accordion-header">
-              <button class="accordion-button collapsed fw-bold text-dark bg-light" type="button" data-bs-toggle="collapse" data-bs-target="#faq3">
-                My migration timed out. What do I do?
-              </button>
-            </h2>
-            <div id="faq3" class="accordion-collapse collapse" data-bs-parent="#faqAccordion">
-              <div class="accordion-body text-muted small">
-                If you are pushing hundreds of thousands of records, the target CRM's API might throttle the connection. Go to the "Review Final Migration Plan" step and <strong>lower the Record Size (Batch Size)</strong>. This forces the engine to send smaller, more digestible chunks of data to the CRM.
-              </div>
-            </div>
-          </div>
-
-          <div class="accordion-item border-secondary-subtle">
-            <h2 class="accordion-header">
-              <button class="accordion-button collapsed fw-bold text-dark bg-light" type="button" data-bs-toggle="collapse" data-bs-target="#faq4">
-                How do I map a relational lookup (e.g., linking a Contact to an Account)?
-              </button>
-            </h2>
-            <div id="faq4" class="accordion-collapse collapse" data-bs-parent="#faqAccordion">
-              <div class="accordion-body text-muted small">
-                When you map a lookup field (like <code>AccountId</code>), an extra dropdown will appear asking for the <strong>Parent Ext ID</strong>. If your CSV has the actual CRM ID of the Account, select <code>Id</code>. If your CSV has a custom identifier (like a Legacy Database ID), select that custom field so the engine can automatically resolve the relationship.
-              </div>
-            </div>
-          </div>
-
-          <div class="accordion-item border-secondary-subtle">
-            <h2 class="accordion-header">
-              <button class="accordion-button collapsed fw-bold text-dark bg-light" type="button" data-bs-toggle="collapse" data-bs-target="#faq6">
-                I ran Update mode, but I don't see an error — did a new record get created anyway?
-              </button>
-            </h2>
-            <div id="faq6" class="accordion-collapse collapse" data-bs-parent="#faqAccordion">
-              <div class="accordion-body text-muted small">
-                <strong>Update</strong> mode is only supposed to touch existing records, never create new ones. Some CRM APIs will auto-create a record anyway if no match is found on your key field. SureShift detects this and <strong>automatically reverts (deletes/archives) any record the CRM auto-created</strong> under Update mode, then reports that row as skipped with the reason. You won't see orphaned records left behind — but you will see a skip reason in your audit report, which is worth reviewing.
-              </div>
-            </div>
-          </div>
-
-          <div class="accordion-item border-secondary-subtle">
-            <h2 class="accordion-header">
-              <button class="accordion-button collapsed fw-bold text-dark bg-light" type="button" data-bs-toggle="collapse" data-bs-target="#faq7">
-                My Update or Upsert job failed instantly with zero records processed. Why?
-              </button>
-            </h2>
-            <div id="faq7" class="accordion-collapse collapse" data-bs-parent="#faqAccordion">
-              <div class="accordion-body text-muted small">
-                Update and Upsert modes <strong>require</strong> a mapped External ID / dedupe key field before any data is sent — without one, the CRM has no reliable way to match rows to existing records. If that field isn't configured, the engine fails the entire batch up front (before making any API calls) rather than guessing at a match. Go back to the mapping step and set a <strong>Target External ID Field</strong>.
-              </div>
-            </div>
-          </div>
-
-          <div class="accordion-item border-secondary-subtle">
-            <h2 class="accordion-header">
-              <button class="accordion-button collapsed fw-bold text-dark bg-light" type="button" data-bs-toggle="collapse" data-bs-target="#faq8">
-                I fixed a few rows the validator flagged — do I have to re-upload the whole file?
-              </button>
-            </h2>
-            <div id="faq8" class="accordion-collapse collapse" data-bs-parent="#faqAccordion">
-              <div class="accordion-body text-muted small">
-                No — the validator stages your upload server-side for the duration of your session. Fix the flagged rows directly in the results grid and click <strong>Re-validate</strong>; only the corrected rows are re-checked against the same session, and your original valid rows aren't touched. Staged sessions do expire after a period of inactivity, though — if you see "Staging session expired," you'll need to re-upload.
-              </div>
-            </div>
-          </div>
-
-        </div>
-        
-        @if (isPrinting) { <hr class="my-5"> }
-      </div>
-      }
-
-      @if (activeTab === 'specs' || isPrinting) {
-      <div class="doc-section p-2" id="panel-specs" role="tabpanel" aria-labelledby="tab-specs" tabindex="0">
-        <h4 class="fw-bold text-dark mb-3">Technical Specifications</h4>
-        <p class="text-muted mb-4">The migration engine is built to handle massive datasets securely without crashing your browser. It utilizes WebSockets for real-time streaming and asynchronous batch processing.</p>
-        
-        <div class="table-responsive border rounded shadow-sm">
-          <table class="table table-hover align-middle mb-0">
-            <thead class="table-light">
-              <tr>
-                <th width="25%" class="py-3 px-4 text-muted small fw-bold text-uppercase">Module</th>
-                <th width="75%" class="py-3 text-muted small fw-bold text-uppercase">Specification & Capability</th>
-              </tr>
-            </thead>
-            <tbody>
-              <tr>
-                <td class="fw-bold px-4 text-dark">Architecture</td>
-                <td class="text-muted">Angular Frontend, Python/Node.js Data Engine, WebSocket Streaming.</td>
-              </tr>
-              <tr>
-                <td class="fw-bold px-4 text-dark">Security & Auth</td>
-                <td class="text-muted">Stateless OAuth 2.0 processing over encrypted TLS. CRM credentials are stored (encrypted at rest) to enable silent token refresh across sessions. Validation runs are staged server-side per session to support pause/fix/re-validate without re-uploading; staging data and generated audit reports (PDF/CSV) are retained per your data-retention policy, not streamed-and-discarded.</td>
-              </tr>
-              <tr>
-                <td class="fw-bold px-4 text-dark">Batch Limits</td>
-                <td class="text-muted">Auto-chunking limits apply per CRM. Salesforce (5,000 default batch, configurable up to the platform's 10,000 ceiling), Zendesk (100 max), HubSpot (100 max), Zoho (100 max per batch; COQL query results additionally capped at 200 rows per request).</td>
-              </tr>
-              <tr>
-                <td class="fw-bold px-4 text-dark">Multi-Object Migrations</td>
-                <td class="text-muted">When migrating several related objects in one job (e.g., Accounts + Contacts), the engine automatically orders them by lookup/reference dependency — parent objects before the children that reference them — so relationship fields resolve correctly without you having to sequence the jobs manually. Circular references are handled with a deferred patch pass.</td>
-              </tr>
-              <tr>
-                <td class="fw-bold px-4 text-dark">Session Resilience</td>
-                <td class="text-muted">If your CRM access token expires mid-migration, the engine silently refreshes it and retries the in-flight request — a running migration will not stop or fail just because a token expired.</td>
-              </tr>
-              <tr>
-                <td class="fw-bold px-4 text-dark">Data Validation Module</td>
-                <td class="text-muted">
-                  Enforces strict CRM schema rules prior to migration. It automatically validates all data types:
-                  <ul class="mb-0 mt-2 ps-3">
-                    <li><strong>Strings:</strong> Enforces maximum character length limits.</li>
-                    <li><strong>Numbers/Currency:</strong> Blocks text input and verifies precision constraints.</li>
-                    <li><strong>Booleans:</strong> Normalizes inputs to valid CRM boolean states (true/false).</li>
-                    <li><strong>Dates/DateTimes:</strong> Validates and auto-converts to ISO 8601 standard formats.</li>
-                    <li><strong>Picklists:</strong> Ensures values are case-sensitive exact matches against active CRM picklist options.</li>
-                    <li><strong>Multi-Picklists:</strong> Validates semicolon-delimited values against allowed options.</li>
-                    <li><strong>References/Lookups:</strong> Verifies relational parent keys and External ID resolutions.</li>
-                  </ul>
-                </td>
-              </tr>
-              <tr>
-                <td class="fw-bold px-4 text-dark border-bottom-0">Error Handling</td>
-                <td class="text-muted border-bottom-0">Row-level transaction rollbacks. One failed row will not fail the entire batch. Generates downloadable audit logs for success and failures.</td>
-              </tr>
-            </tbody>
-          </table>
-        </div>
-        
-        @if (isPrinting) { <hr class="my-5"> }
-      </div>
-      }
-
-      @if (activeTab === 'salesforce' || isPrinting) {
-      <div class="doc-section p-2" id="panel-salesforce" role="tabpanel" aria-labelledby="tab-salesforce" tabindex="0">
-        <h4 class="fw-bold text-dark mb-3"><i class="feather icon-cloud text-primary"></i> Salesforce Configuration & Rules</h4>
-        
-        <div class="alert alert-info border-info-subtle d-flex align-items-center gap-3 shadow-sm mb-4">
-          <i class="feather icon-shield fs-3 text-info"></i>
-          <span class="small text-dark">
-            <strong>Authentication Requirement:</strong> You can log in instantly using our pre-approved <strong>Global Auth Client</strong>. However, if your Salesforce org restricts third-party integrations, you must configure a private <strong>Connected App</strong>.
-          </span>
-        </div>
-
-        <h6 class="fw-bold border-bottom pb-2 text-dark mt-4"><i class="feather icon-database text-primary"></i> Salesforce Data Rules</h6>
-        <ul class="list-group list-group-flush mb-4 shadow-sm border rounded">
-          <li class="list-group-item bg-white py-2 small text-muted">
-            <strong class="text-dark">State & Country Picklists:</strong> The engine automatically converts full country and state names (e.g., "United States of America") into standard ISO Alpha-2 codes (e.g., "US") for you.
-          </li>
-          <li class="list-group-item bg-white py-2 small text-muted">
-            <strong class="text-dark">Salesforce IDs:</strong> Any mapped Salesforce ID must be strictly alphanumeric and exactly 15 or 18 characters long.
-          </li>
-          <li class="list-group-item bg-white py-2 small text-muted">
-            <strong class="text-dark">Website URLs:</strong> The engine will automatically prepend <code>https://</code> to any website fields if it is missing.
-          </li>
-          <li class="list-group-item bg-white py-2 small text-muted">
-            <strong class="text-dark">Dependent Picklists:</strong> The engine automatically respects picklist dependencies. If you map a dependent field, its value must be valid for the parent (Controller) field's value.
-          </li>
-          <li class="list-group-item bg-white py-2 small text-muted">
-            <strong class="text-dark">Multi-Currency Orgs:</strong> If your Salesforce Org uses multiple currencies, you <strong>must</strong> map the <code>CurrencyIsoCode</code> column whenever mapping currency fields, or the row will fail.
-          </li>
-          <li class="list-group-item bg-white py-2 small text-muted">
-            <strong class="text-dark">Sandbox vs. Production:</strong> When connecting a Salesforce org, choose <strong>Production</strong> or <strong>Sandbox</strong> up front — this determines whether the engine authenticates against <code>login.salesforce.com</code> or <code>test.salesforce.com</code>. Connecting to the wrong environment is the most common cause of an org "not showing the objects I expect."
-          </li>
-          <li class="list-group-item bg-white py-2 small text-muted">
-            <strong class="text-dark">File & Attachment Migration:</strong> Migrating record attachments (legacy Attachments and modern Files) is currently supported <strong>Salesforce → Salesforce only</strong>. Moving files into or out of Zoho, Zendesk, or HubSpot is not yet supported — only the record data itself migrates for those CRMs.
-          </li>
-        </ul>
-
-        <h6 class="fw-bold border-bottom pb-2 text-dark">Private Connected App Setup (If Required)</h6>
-        <div class="d-flex align-items-start gap-3 mt-3 mb-3">
-          <div class="step-number">1</div>
-          <p class="text-muted small mt-1 mb-0">Log into Salesforce as a System Administrator. Go to <strong>Setup > App Manager > New Connected App</strong>.</p>
-        </div>
-        <div class="d-flex align-items-start gap-3 mb-3">
-          <div class="step-number">2</div>
-          <p class="text-muted small mt-1 mb-0">Enable OAuth Settings. Set the Callback URL to this application's redirect URI (e.g., <code>https://your-app.com/oauth/callback</code>).</p>
-        </div>
-        <div class="d-flex align-items-start gap-3 mb-4">
-          <div class="step-number">3</div>
-          <p class="text-muted small mt-1 mb-0">Select required OAuth Scopes: <strong>Manage user data via APIs (api)</strong>, <strong>Perform requests at any time (refresh_token, offline_access)</strong>.</p>
-        </div>
-        
-        @if (isPrinting) { <hr class="my-5"> }
-      </div>
-      }
-
-      @if (activeTab === 'zendesk' || isPrinting) {
-      <div class="doc-section p-2" id="panel-zendesk" role="tabpanel" aria-labelledby="tab-zendesk" tabindex="0">
-        <h4 class="fw-bold text-dark mb-3"><i class="feather icon-headphones text-primary"></i> Zendesk Configuration & Rules</h4>
-        
-        <div class="alert alert-info border-info-subtle d-flex align-items-center gap-3 shadow-sm mb-4">
-          <i class="feather icon-shield fs-3 text-info"></i>
-          <span class="small text-dark">
-            <strong>Authentication Requirement:</strong> You can authorize via our <strong>Global Auth Client</strong> (OAuth). Alternatively, if you require a service account integration, you can use a generated <strong>API Token</strong> from your Zendesk Admin Center.
-          </span>
-        </div>
-
-        <h6 class="fw-bold border-bottom pb-2 text-dark mt-4"><i class="feather icon-database text-primary"></i> Zendesk Data Rules</h6>
-        <ul class="list-group list-group-flush mb-4 shadow-sm border rounded">
-          <li class="list-group-item bg-white py-2 small text-muted">
-            <strong class="text-dark">Ticket Statuses:</strong> Must exactly match: <code>new</code>, <code>open</code>, <code>pending</code>, <code>hold</code>, <code>solved</code>, or <code>closed</code>.
-          </li>
-          <li class="list-group-item bg-white py-2 small text-muted">
-            <strong class="text-dark">Ticket Priorities:</strong> Must exactly match: <code>low</code>, <code>normal</code>, <code>high</code>, or <code>urgent</code>.
-          </li>
-          <li class="list-group-item bg-white py-2 small text-muted">
-            <strong class="text-dark">Zendesk Tags:</strong> Tags cannot contain special characters (like @, #, !). The engine will automatically convert commas and semicolons into spaces.
-          </li>
-          <li class="list-group-item bg-white py-2 small text-muted">
-            <strong class="text-dark">Lookup IDs:</strong> Any mapped Zendesk ID must be purely numeric (no letters).
-          </li>
-        </ul>
-        
-        <h6 class="fw-bold border-bottom pb-2 text-dark">API Token Setup (Alternative)</h6>
-        <div class="d-flex align-items-start gap-3 mt-3 mb-3">
-          <div class="step-number">1</div>
-          <p class="text-muted small mt-1 mb-0">Identify your subdomain. If your URL is <code>https://mycompany.zendesk.com</code>, your subdomain is <strong>mycompany</strong>.</p>
-        </div>
-        <div class="d-flex align-items-start gap-3 mb-3">
-          <div class="step-number">2</div>
-          <p class="text-muted small mt-1 mb-0">Log in to Zendesk Admin Center. Navigate to <strong>Apps and integrations > APIs > Zendesk API</strong>.</p>
-        </div>
-        <div class="d-flex align-items-start gap-3 mb-2">
-          <div class="step-number">3</div>
-          <p class="text-muted small mt-1 mb-0">Enable <strong>Token Access</strong>. Create a new API token, copy it immediately, and save it in your Migration Engine connection settings.</p>
-        </div>
-        
-        @if (isPrinting) { <hr class="my-5"> }
-      </div>
-      }
-
-      @if (activeTab === 'hubspot' || isPrinting) {
-      <div class="doc-section p-2" id="panel-hubspot" role="tabpanel" aria-labelledby="tab-hubspot" tabindex="0">
-        <h4 class="fw-bold text-dark mb-3"><i class="feather icon-share-2 text-primary"></i> HubSpot Configuration & Rules</h4>
-        
-        <div class="alert alert-info border-info-subtle d-flex align-items-center gap-3 shadow-sm mb-4">
-          <i class="feather icon-shield fs-3 text-info"></i>
-          <span class="small text-dark">
-            <strong>Authentication Requirement:</strong> Most users can authorize using our <strong>Global Auth Client</strong> (Public App). Since HubSpot has deprecated API Keys, strict environments will need to configure a <strong>Private App</strong>.
-          </span>
-        </div>
-
-        <h6 class="fw-bold border-bottom pb-2 text-dark mt-4"><i class="feather icon-database text-primary"></i> HubSpot Data Rules</h6>
-        <ul class="list-group list-group-flush mb-4 shadow-sm border rounded">
-          <li class="list-group-item bg-white py-2 small text-muted">
-            <strong class="text-dark">String Limits:</strong> HubSpot strictly limits standard text properties to 65,536 characters.
-          </li>
-          <li class="list-group-item bg-white py-2 small text-muted">
-            <strong class="text-dark">Emails:</strong> Email fields are strictly validated against a regex pattern to prevent the HubSpot API from rejecting the entire batch.
-          </li>
-          <li class="list-group-item bg-white py-2 small text-muted">
-            <strong class="text-dark">Multiple Checkboxes:</strong> If mapping to a multiple checkbox property, use semicolons (<code>;</code>) to separate your values.
-          </li>
-          <li class="list-group-item bg-white py-2 small text-danger-emphasis bg-danger-subtle">
-            <strong class="text-dark"><i class="feather icon-alert-triangle text-danger me-1"></i> Associations Are Not Auto-Migrated:</strong> Unlike Salesforce/Zoho lookups, HubSpot links objects (e.g., Contact ↔ Company, Deal ↔ Contact) through a separate Associations API rather than a property on the record. Reference/lookup fields mapped to a HubSpot target are currently <strong>not</strong> written automatically — plan a manual or custom association pass after the object migration completes.
-          </li>
-        </ul>
-
-        <h6 class="fw-bold border-bottom pb-2 text-dark">Private App Setup (If Required)</h6>
-        <div class="d-flex align-items-start gap-3 mt-3 mb-3">
-          <div class="step-number">1</div>
-          <p class="text-muted small mt-1 mb-0">In your HubSpot account, click the <strong>Settings icon</strong> in the main navigation bar.</p>
-        </div>
-        <div class="d-flex align-items-start gap-3 mb-3">
-          <div class="step-number">2</div>
-          <p class="text-muted small mt-1 mb-0">Go to <strong>Integrations > Private Apps</strong> and click <strong>Create a private app</strong>.</p>
-        </div>
-        <div class="d-flex align-items-start gap-3 mb-2">
-          <div class="step-number">3</div>
-          <p class="text-muted small mt-1 mb-0">Under the Scopes tab, grant read and write permissions for the objects you intend to migrate (e.g., <code>crm.objects.contacts.read</code>, <code>crm.objects.contacts.write</code>).</p>
-        </div>
-        
-        @if (isPrinting) { <hr class="my-5"> }
-      </div>
-      }
-
-      @if (activeTab === 'zoho' || isPrinting) {
-      <div class="doc-section p-2" id="panel-zoho" role="tabpanel" aria-labelledby="tab-zoho" tabindex="0">
-        <h4 class="fw-bold text-dark mb-3"><i class="feather icon-layout text-primary"></i> Zoho CRM Configuration & Rules</h4>
-        
-        <div class="alert alert-info border-info-subtle d-flex align-items-center gap-3 shadow-sm mb-4">
-          <i class="feather icon-shield fs-3 text-info"></i>
-          <span class="small text-dark">
-            <strong>Authentication Requirement:</strong> You can seamlessly log in using our <strong>Global Auth Client</strong>. If your Zoho CRM is heavily customized or siloed, you will need to register a private application in the <strong>Zoho API Console</strong>.
-          </span>
-        </div>
-
-        <h6 class="fw-bold border-bottom pb-2 text-dark mt-4"><i class="feather icon-database text-primary"></i> Zoho Data Rules</h6>
-        <ul class="list-group list-group-flush mb-4 shadow-sm border rounded">
-          <li class="list-group-item bg-white py-2 small text-muted">
-            <strong class="text-dark">Zoho IDs:</strong> Native Zoho IDs (like OwnerId or ParentId) are extremely strict. They must be purely numeric and exactly 18 or 19 digits long (e.g., <code>4150868000004938001</code>). Excel often breaks these, so format your ID column as Text before saving.
-          </li>
-          <li class="list-group-item bg-white py-2 small text-muted">
-            <strong class="text-dark">Read-Only Fields:</strong> Auto-Number and Formula fields cannot be mapped. The engine will block data mapped to these fields.
-          </li>
-        </ul>
-
-        <h6 class="fw-bold border-bottom pb-2 text-dark">Private API Console Setup (If Required)</h6>
-        <div class="d-flex align-items-start gap-3 mt-3 mb-3">
-          <div class="step-number">1</div>
-          <p class="text-muted small mt-1 mb-0">Identify your Data Center Region. Check your Zoho URL (e.g., <code>zoho.com</code> is US, <code>zoho.eu</code> is Europe, <code>zoho.in</code> is India).</p>
-        </div>
-        <div class="d-flex align-items-start gap-3 mb-3">
-          <div class="step-number">2</div>
-          <p class="text-muted small mt-1 mb-0">Go to the <strong>Zoho API Console</strong> (api-console.zoho.com) and click <strong>Add Client > Server-based Applications</strong>.</p>
-        </div>
-        <div class="d-flex align-items-start gap-3 mb-2">
-          <div class="step-number">3</div>
-          <p class="text-muted small mt-1 mb-0">Ensure the required scope <code>ZohoCRM.modules.ALL</code> is approved when authorizing the application connection.</p>
-        </div>
-      </div>
-      }
-
-    </app-card>
-  </div>
-</div>
+}

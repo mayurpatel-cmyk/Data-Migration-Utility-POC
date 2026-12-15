@@ -3,6 +3,7 @@ import inspect
 import httpx
 import traceback
 import logging
+import time
 from fastapi import APIRouter, WebSocket, WebSocketDisconnect, HTTPException, Depends
 from app.api.dependencies.auth import get_current_user
 from app.services.validator_service import process_validation_batch
@@ -22,6 +23,7 @@ from app.services.payload_builder import PayloadBuilderService
 from app.services.audit_service import AuditService
 from app.services.field_access_utils import find_non_writable_mapped_fields
 from app.services.id_mapping_service import IdMappingService
+from app.services.parent_scope_service import ParentScopeService, ParentScopeError, ScopeContext
 from app.services.migrators.cross_crm_file_migrator import CrossCrmFileMigrator
 from app.services.crm_picklist_sync_service import MultiCrmPicklistSyncService
 from app.services.file_adapters.registry import supported_crms, effective_strategy
@@ -137,6 +139,15 @@ async def _resolve_live_credentials(websocket, user_id, pairs, failed_status: st
     return creds
 
 
+def _defer_foreign_references(mappings: list, source_crm: str) -> list:
+    """Reference values coming from another CRM (Zendesk / Zoho / HubSpot) are that CRM's ids, not Salesforce Ids.
+    They are swapped for the new Ids by the id map when the job runs, so validation must not format-check them.
+    CSV and Salesforce sources keep the strict check (their values are expected to be real Salesforce Ids)."""
+    if (source_crm or "").lower() in ("salesforce", "csv", ""):
+        return mappings
+    return [dict(m, deferReferenceCheck=True) if m.get("type") == "reference" else m for m in mappings]
+
+
 def get_db_path(session_id: str):
     session_id = _require_valid_session_id(session_id)
     crm_folder, obj_folder = _parse_session_id(session_id)
@@ -171,6 +182,26 @@ def _iter_session_rows(db_path: str, is_valid: bool):
                 yield json.loads(data)
     finally:
         conn.close()
+
+
+async def _run_blocking_with_heartbeat(websocket, fn, waiting_log: str, interval: float = 8.0, **kwargs):
+    """Runs a blocking function (network uploads, PDF generation) in a worker thread so the event loop -- and with it
+    the websocket ping/pong and every other request -- keeps running, and sends a progress line every `interval`
+    seconds so the browser / proxy never sees a silent socket during a slow upload."""
+    task = asyncio.create_task(asyncio.to_thread(fn, **kwargs))
+    try:
+        while True:
+            done, _ = await asyncio.wait({task}, timeout=interval)
+            if done:
+                return task.result()
+            try:
+                await websocket.send_json({"log": waiting_log, "status": "Finalizing"})
+            except Exception:
+                pass  # client went away; keep the worker running so the report still gets saved / queued
+    except asyncio.CancelledError:
+        # Don't abandon the worker: let it finish saving (or queueing) the report in the background.
+        task.add_done_callback(lambda t: t.exception() if not t.cancelled() else None)
+        raise
 
 
 def _persist_validation_history(*, user_id, session_id, source_crm, target_crm, target_object,
@@ -490,7 +521,7 @@ async def websocket_migration(ws: WebSocket):
                 try:
                     if parent.status() != "completed":
                         raise ValueError("Only a completed run can be retried; resume interrupted runs instead.")
-                    store = parent.fork_for_retry()
+                    store = parent.fork_for_retry(only_pending=bool(payload.get("onlyQueued")))
                 except ValueError as e:
                     await websocket.send_json({"log": f"FATAL: {e}", "status": "Failed"})
                     parent.close()
@@ -528,6 +559,17 @@ async def websocket_migration(ws: WebSocket):
         source_migrator = MIGRATORS.get(source_crm) if source_crm != "csv" else None
         target_creds = live["target"]
         target_migrator = MIGRATORS.get(target_crm)
+        if target_migrator is None or not callable(getattr(target_migrator, "upload", None)):
+            # e.g. Zendesk: it can be a SOURCE (extract) but has no write adapter yet. Fail clearly instead of
+            # letting every row fail one by one.
+            final_status = "failed"
+            await websocket.send_json({
+                "log": f"FATAL: Writing data into {target_crm.capitalize()} is not supported yet "
+                       f"(it can only be used as a migration source).",
+                "status": "Failed",
+            })
+            await websocket.close()
+            return
 
         async def send_log(msg: str, status: str = "Running"):
             await websocket.send_json({"log": msg, "status": status})
@@ -576,6 +618,14 @@ async def websocket_migration(ws: WebSocket):
                 keyedJobs=[i for i, q in enumerate(execution_queue) if q.get("correlationField")],
             )
         store.add_participant(user_id, user_name or user_email, mode)
+        if mode == "start":
+            store.set_run_meta(runKind="migration", retryRound=0, resumeCount=0)
+        elif mode == "restart":
+            store.set_run_meta(runKind="restart", retryRound=0, resumeCount=0)
+        elif mode == "retry_failed":
+            store.set_run_meta(runKind="retry")  # the round number was set when the retry run was created
+        elif mode == "resume":
+            store.set_run_meta(resumeCount=int(run_meta.get("resumeCount") or 0) + 1)
         if mode == "retry_failed":
             _c = store.counts()
             retry_baseline_success = _c.get("success", 0)
@@ -638,13 +688,25 @@ async def websocket_migration(ws: WebSocket):
                     return
 
                 # ---------------- picklist sync (only for fields whose Sync toggle is ON; also on retry / resume) ----------------
-                if source_crm == "salesforce" and target_crm == "salesforce" and not job.get("isPass3Patch", False):
+                if source_crm != "csv" and not job.get("isPass3Patch", False):
                     picklist_sync_mappings = [m for m in mappings if m.get("syncPicklistValues")]
                     if picklist_sync_mappings:
-                        sync_result = await PicklistSyncService.sync(
-                            client, source_creds, target_creds, user_id,
-                            source_object, target_object, picklist_sync_mappings, send_log,
-                        )
+                        picklist_sync_started = time.perf_counter()
+                        if source_crm == "salesforce" and target_crm == "salesforce":
+                            sync_result = await PicklistSyncService.sync(
+                                client, source_creds, target_creds, user_id,
+                                source_object, target_object, picklist_sync_mappings, send_log,
+                            )
+                        else:   # Zendesk / Zoho / HubSpot on either side
+                            sync_result = await MultiCrmPicklistSyncService.sync(
+                                client, source_crm, target_crm, source_creds, target_creds, user_id,
+                                source_object, target_object, picklist_sync_mappings, send_log,
+                            )
+                        if target_crm == "salesforce":
+                            await send_log(
+                                f"[{target_object}] Timing: Picklist sync took "
+                                f"{time.perf_counter() - picklist_sync_started:.2f}s."
+                            )
                         if sync_result["failed"]:
                             final_status = "failed"
                             await websocket.send_json({
@@ -656,6 +718,7 @@ async def websocket_migration(ws: WebSocket):
                             return
 
                 # ---------------- extract once, then freeze ----------------
+                source_prep_started = time.perf_counter()
                 if store.is_extracted(job_index):
                     source_records = store.load_extracted(job_index)
                     if mode == "retry_failed":
@@ -706,9 +769,17 @@ async def websocket_migration(ws: WebSocket):
                     else:
                         source_mode = "Direct API Sync"
                         await send_log(f"[{target_object}] Direct API extraction from {source_crm.capitalize()}...")
-                        extract_result = await source_migrator.extract(
-                            client, source_creds, source_object, extraction_query, mappings, send_log, time_filter
-                        )
+                        try:
+                            extract_result = await ParentScopeService.extract(
+                                source_migrator, client, source_creds, source_object, extraction_query, mappings,
+                                send_log, time_filter,
+                                ScopeContext(user_id, source_crm, target_crm, source_instance, target_instance),
+                            )
+                        except ParentScopeError as exc:
+                            final_status = "failed"
+                            await websocket.send_json({"log": f"[{target_object}] FATAL: {exc}", "status": "Failed"})
+                            await websocket.close()
+                            return
                         if isinstance(extract_result, tuple):
                             source_records, actual_query_used = extract_result
                         else:
@@ -722,6 +793,31 @@ async def websocket_migration(ws: WebSocket):
                     store.set_job_meta(job_index, sessionId=session_id, sourceMode=source_mode, actualQueryUsed=actual_query_used)
                     store.save_extracted(job_index, source_records)  # the freeze point: resume never re-extracts
                     store.save_ref_raw(job_index, ref_raw)          # lets a retry re-link children to parents created later
+                if target_crm == "salesforce":
+                    await send_log(
+                        f"[{target_object}] Timing: Source load/extract, reference remap, and checkpoint "
+                        f"took {time.perf_counter() - source_prep_started:.2f}s."
+                    )
+
+                if source_crm == "csv" and op_mode != "delete" and not job.get("isPass3Patch", False):
+                    if mappings:
+                        csv_sync_mappings = [
+                            m for m in mappings
+                            if not (target_crm == "zendesk" and m.get("syncPicklistValues") is False)
+                        ]
+                        csv_sync = await MultiCrmPicklistSyncService.sync_from_rows(
+                            client, target_crm, target_creds, user_id, target_object,
+                            csv_sync_mappings, source_records, send_log, auto=True,
+                        )
+                        if csv_sync["failed"]:
+                            final_status = "failed"
+                            await websocket.send_json({
+                                "log": f"[{target_object}] FATAL: picklist sync failed for "
+                                       f"{', '.join(csv_sync['failed'])}. Aborting before data load.",
+                                "status": "Failed",
+                            })
+                            await websocket.close()
+                            return
 
                 # ---------------- plan passes ----------------
                 options_base = {
@@ -760,8 +856,13 @@ async def websocket_migration(ws: WebSocket):
                 guarded_picklists: dict = {}
                 if target_crm == "salesforce" and op_mode != "delete":
                     try:
+                        picklist_guard_started = time.perf_counter()
                         guarded_picklists = await PicklistSyncService.load_active_picklist_values(
                             client, target_creds, user_id, target_object, mappings,
+                        )
+                        await send_log(
+                            f"[{target_object}] Timing: Target picklist guard load took "
+                            f"{time.perf_counter() - picklist_guard_started:.2f}s."
                         )
                     except (PicklistSyncError, httpx.HTTPError) as exc:
                         final_status = "failed"
@@ -775,10 +876,17 @@ async def websocket_migration(ws: WebSocket):
 
                 for pass_no, pass_name, pass_op, builder_opts in plan:
                     coerce_errors: list = []  # rows rejected by the payload builder (bad type / missing match key)
+                    payload_build_started = time.perf_counter()
                     payload_data = PayloadBuilderService.build_payload(
                         source_records, mappings, {**builder_opts, "nullStrings": job.get("nullStrings")}, target_crm,
                         errors=coerce_errors,
                     )
+                    if target_crm == "salesforce":
+                        await send_log(
+                            f"[{target_object}] Timing: Built {len(payload_data):,} payload records from "
+                            f"{len(source_records):,} source records in "
+                            f"{time.perf_counter() - payload_build_started:.2f}s."
+                        )
                     if guarded_picklists:
                         _settled = store.settled_row_idxs(job_index, pass_no)
                         _locked = [i for i in payload_data if i["originalIndex"] in _settled]
@@ -807,6 +915,7 @@ async def websocket_migration(ws: WebSocket):
                     if pass_op in ("update", "upsert") and ext_id_field:
                         dedupe_key = "external_id" if target_crm == "zendesk" else ext_id_field
 
+                    pass_started = time.perf_counter()
                     await runner.run_pass(PassSpec(
                         job_idx=job_index, pass_no=pass_no, pass_name=pass_name, op_mode=pass_op,
                         target_object=target_object, ext_id_field=ext_id_field, segment_size=segment_size,
@@ -816,6 +925,11 @@ async def websocket_migration(ws: WebSocket):
                         parent_job_idx=(job_index if pass_no == 2 else parent_job_idx if pass_no == 3 else None),
                         precheck_errors=coerce_errors,
                     ))
+                    if target_crm == "salesforce":
+                        await send_log(
+                            f"[{target_object}] Timing: {pass_name} upload and checkpoint took "
+                            f"{time.perf_counter() - pass_started:.2f}s."
+                        )
 
                 # ---------------- id mapping ----------------
                 job_success_records = store.job_success_records(job_index)
@@ -888,6 +1002,13 @@ async def websocket_migration(ws: WebSocket):
                                     "deferredRecordCount": max(0, len(job_id_map) - len(scoped_id_map)),
                                 },
                             })
+                            # remember failed files so "Retry failed" can re-run this job's file pass
+                            _file_failed = ((file_results.get("attachments") or {}).get("error", 0)
+                                            + (file_results.get("files") or {}).get("error", 0))
+                            if _file_failed:
+                                store.set_kv(f"file_failures:{job_index}", str(_file_failed))
+                            else:
+                                store.delete_kv(f"file_failures:{job_index}")
                             if file_results.get("apiLimitReached"):
                                 raise ApiQuotaExhausted("The daily API limit was reached during file migration.")
                     store.mark_files_done(job_index)
@@ -903,9 +1024,20 @@ async def websocket_migration(ws: WebSocket):
             last_job = execution_queue[last_idx]
             last_meta = store.get_job_meta(last_idx)
             report_urls = {}
+            retry_summary = None
+            if mode == "retry_failed":
+                retry_summary = {
+                    "attempted": retry_attempted,
+                    "recovered": max(0, len(safe_success_data) - retry_baseline_success),
+                    "stillFailing": len(formatted_errors),
+                }
+            _kind = store.run_kind_info()
             try:
                 await websocket.send_json({"log": "Generating Audit Reports (PDF & CSV)...", "status": "Finalizing"})
-                report_urls = AuditService.generate_and_save_reports(
+                report_urls = await _run_blocking_with_heartbeat(
+                    websocket,
+                    AuditService.generate_and_save_reports,
+                    "Still saving audit reports - the network looks slow, retrying...",
                     user_id=user_id,
                     session_id=last_meta.get("sessionId") or f"direct_{str(uuid.uuid4())[:8]}",
                     source_crm=source_crm,
@@ -921,21 +1053,34 @@ async def websocket_migration(ws: WebSocket):
                     user_name=user_name,
                     source_mode=last_meta.get("sourceMode", "Direct API Sync"),
                     actual_query_used=last_meta.get("actualQueryUsed"),
+                    run_id=store.run_id,
+                    run_kind=_kind["runKind"],
+                    retry_round=_kind["retryRound"],
+                    parent_run_id=store._run_row()["parent_run_id"],
+                    resume_count=_kind["resumeCount"],
+                    retry_summary=retry_summary,
                 )
             except Exception:
                 logger.exception("Failed to generate/persist migration reports for run %s", store.run_id)
                 report_urls = {}
 
-            retry_summary = None
-            if mode == "retry_failed":
-                retry_summary = {
-                    "attempted": retry_attempted,
-                    "recovered": max(0, len(safe_success_data) - retry_baseline_success),
-                    "stillFailing": len(formatted_errors),
-                }
+            if report_urls.get("pending"):
+                await websocket.send_json({
+                    "log": "The network blocked the report upload. Your PDF/CSV reports are saved on the server and "
+                           "will sync to History automatically as soon as the connection works (open Migration History to retry now).",
+                    "status": "Finalizing",
+                })
+
+            if retry_summary:
                 await websocket.send_json({
                     "log": f"Retry result: {retry_summary['recovered']} of {retry_summary['attempted']} record(s) recovered, "
                            f"{retry_summary['stillFailing']} still failing.",
+                    "status": "Finalizing",
+                })
+            _file_failures = store.file_failure_total()
+            if _file_failures:
+                await websocket.send_json({
+                    "log": f"{_file_failures} file/attachment(s) could not be copied. Use Retry failed to try them again.",
                     "status": "Finalizing",
                 })
             final_status = "completed"
@@ -950,7 +1095,7 @@ async def websocket_migration(ws: WebSocket):
                 "skippedData": formatted_skipped,
                 "reportUrls": report_urls,
                 "runId": store.run_id,
-                "retryable": len(formatted_errors) > 0,
+                "retryable": len(formatted_errors) > 0 or store.file_failure_total() > 0,
                 "retrySummary": retry_summary,
             })
         await websocket.close()
@@ -1055,7 +1200,7 @@ async def websocket_validate_stream(websocket: WebSocket):
 
             fixed_records = payload.get("fixedRecords", [])
             query = payload.get("query", "").strip()
-            mappings = payload.get("mappings", [])
+            mappings = _defer_foreign_references(payload.get("mappings", []), _parse_session_id(session_id)[0])
             dedupe_key = payload.get("dedupeKey", "")
             sf_rules = payload.get("sfRules", {})
             target_crm = payload.get("targetCrmId", "salesforce").lower()
@@ -1130,7 +1275,7 @@ async def websocket_validate_stream(websocket: WebSocket):
         target_crm = payload.get("targetCrmId", "salesforce").lower()
         obj_name = payload.get("objectName", "")
         query = payload.get("query", "").strip()
-        mappings = payload.get("mappings", [])
+        mappings = _defer_foreign_references(payload.get("mappings", []), source_crm)
         dedupe_key = payload.get("dedupeKey", "")
         sf_rules = payload.get("sfRules", {})
         time_filter = payload.get("migrationTimeFilter")
@@ -1170,9 +1315,22 @@ async def websocket_validate_stream(websocket: WebSocket):
         async with httpx.AsyncClient(timeout=60.0) as client:
             try:
                 # 1. DYNAMIC API EXTRACTION
-                extract_result = await source_migrator.extract(
-                    client, source_creds, obj_name, query, mappings, send_log, time_filter
-                )
+                scope_ctx = None
+                if ParentScopeService.has_scope(query):
+                    _tgt = CrmService.get_active_crm_credentials(user_id, target_crm, "target")
+                    scope_ctx = ScopeContext(
+                        user_id, source_crm, target_crm,
+                        source_creds.get("instance_url") or source_creds.get("api_domain") or source_creds.get("subdomain"),
+                        _tgt.get("instance_url") or _tgt.get("api_domain") or _tgt.get("subdomain"),
+                    )
+                if scope_ctx:
+                    extract_result = await ParentScopeService.extract(
+                        source_migrator, client, source_creds, obj_name, query, mappings, send_log, time_filter, scope_ctx
+                    )
+                else:
+                    extract_result = await source_migrator.extract(
+                        client, source_creds, obj_name, query, mappings, send_log, time_filter
+                    )
 
                 if isinstance(extract_result, tuple):
                     raw_records, validation_query_used = extract_result
@@ -1326,6 +1484,7 @@ async def get_crm_object_count(
     role: str = "source",
     query: str = "",
     timeFilter: str = "",
+    targetCrmId: str = "",   # required only when the query uses {{MIGRATED:<Object>}}
     current_user = Depends(get_current_user)
 ):
     crm_lower = crm_id.lower()
@@ -1338,13 +1497,44 @@ async def get_crm_object_count(
         except (json.JSONDecodeError, TypeError):
             raise HTTPException(status_code=400, detail="timeFilter must be valid JSON.")
 
+    scoped_queries = None
+    scope_limit = None
+    scope_approximate = False
+    if ParentScopeService.has_scope(query):
+        if not targetCrmId:
+            raise HTTPException(status_code=400, detail="targetCrmId is required when the query uses {{MIGRATED:<Object>}}.")
+        tgt = CrmService.get_active_crm_credentials(current_user.id, targetCrmId.lower(), "target")
+        scope_ctx = ScopeContext(
+            current_user.id, crm_lower, targetCrmId,
+            creds.get("instance_url") or creds.get("api_domain") or creds.get("subdomain"),
+            tgt.get("instance_url") or tgt.get("api_domain") or tgt.get("subdomain"),
+        )
+        try:
+            if crm_lower == "zendesk":
+                scoped_queries = ParentScopeService.plan_zendesk(query, scope_ctx, object_name).queries
+                scope_approximate = True
+            else:
+                scoped_queries, scope_limit, _ = ParentScopeService.expand(query, scope_ctx)
+                scope_approximate = len(scoped_queries) > 1 and bool(re.search(r"(?i)\bor\b", query))
+        except ParentScopeError as exc:
+            raise HTTPException(status_code=400, detail=str(exc))
+
     async def _fetch(token):
         creds["access_token"] = token
+        if scoped_queries:
+            gate = asyncio.Semaphore(5)
+
+            async def _count_one(q: str) -> int:
+                async with gate:
+                    return int(await CrmQueryService.get_object_count(creds, object_name, crm_lower, q, time_filter) or 0)
+
+            total = sum(await asyncio.gather(*(_count_one(q) for q in scoped_queries)))
+            return min(total, scope_limit) if scope_limit else total
         return await CrmQueryService.get_object_count(creds, object_name, crm_lower, query, time_filter)
 
     try:
         count = await _fetch(creds["access_token"])
-        return {"count": count}
+        return {"count": count, "approximate": scope_approximate}
     except HTTPException as e:
         if e.status_code == 401:
             try:
@@ -1354,7 +1544,7 @@ async def get_crm_object_count(
                     raise crm_session_expired(crm_lower, role)
                 raise
             count = await _fetch(new_token)
-            return {"count": count}
+            return {"count": count, "approximate": scope_approximate}
         raise e
 
 

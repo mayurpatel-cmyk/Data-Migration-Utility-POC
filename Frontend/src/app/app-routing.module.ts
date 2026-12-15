@@ -44,6 +44,10 @@ export const routes: Routes = [
         loadComponent: () => import('./demo/dashboard/migration-docs/migration-docs.component').then((c) => c.MigrationDocsComponent)
       },
       {
+        path: 'migration-dashboard',
+        loadComponent: () => import('./demo/dashboard/Migration-dashboard/Migration-dashboard.component').then((c) => c.MigrationDashboardComponent)
+      },
+      {
         path: 'migration-history',
         loadComponent: () => import('./demo/dashboard/Migration-history/migration-history.component').then((c) => c.MigrationHistoryComponent)
       }

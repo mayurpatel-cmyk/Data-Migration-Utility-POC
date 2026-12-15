@@ -11,12 +11,12 @@
     --muted: #6b7280;
     --source: #2f5d9e;
     --source-soft: #eaf0fa;
-    --target: #0f9e8e;
-    --target-soft: #e6f7f4;
-    --success: #1a9c6b;
-    --success-soft: #e7f7ef;
-    --warn: #b5650d;
-    --warn-soft: #fbf0e2;
+    --target: #0b5b44;
+    --target-soft: #e8f5ef;
+    --success: #0b5b44;
+    --success-soft: #e8f5ef;
+    --warn: #7a4a0b;
+    --warn-soft: #fff4df;
     font-family: 'Inter', -apple-system, sans-serif;
     color: var(--ink);
     background: var(--paper);
@@ -123,7 +123,7 @@
     transform: translateY(-50%);
   }
   .rail-track.rail-track--live::before {
-    background: linear-gradient(90deg, var(--source), var(--target));
+    background: #356bd1;
   }
   .rail-dot {
     width: 9px; height: 9px; border-radius: 50%;
@@ -415,6 +415,33 @@
         </div>
       </div>
     </div>
+
+    @if (!selectedSource && !selectedTarget) {
+    <section class="conn-route-preview" aria-label="Migration workflow">
+      <div class="conn-route-preview-heading">
+        <h2>One migration. A clear path.</h2>
+        <p>Connect your systems, choose a route, then map, validate, and migrate your data.</p>
+      </div>
+      <ol class="conn-route-stops">
+        <li class="conn-route-stop conn-route-stop--source">
+          <span class="conn-route-node" aria-hidden="true"></span>
+          <div><strong>Connect</strong><small>Choose source and target</small></div>
+        </li>
+        <li class="conn-route-stop conn-route-stop--map">
+          <span class="conn-route-node" aria-hidden="true"></span>
+          <div><strong>Choose a route</strong><small>Direct API or CSV / Excel</small></div>
+        </li>
+        <li class="conn-route-stop conn-route-stop--check">
+          <span class="conn-route-node" aria-hidden="true"></span>
+          <div><strong>Map &amp; validate</strong><small>Review fields and records</small></div>
+        </li>
+        <li class="conn-route-stop conn-route-stop--done">
+          <span class="conn-route-node" aria-hidden="true"></span>
+          <div><strong>Migrate</strong><small>Run and review results</small></div>
+        </li>
+      </ol>
+    </section>
+    }
 
     @if (selectedSource || selectedTarget) {
     <div class="mb-4 animate__animated animate__fadeIn">

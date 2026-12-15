@@ -30,23 +30,26 @@ from app.api.crm_routes import router as crm_router
 from app.api.metadata_routes import router as metadata_router
 from app.api.migration_history import router as migration_history
 from app.api.file_migration_routes import router as file_migration_router
-from app.services.staging_cleanup_service import run_staging_cleanup_loop
-from app.api.file_migration_routes import router as file_migration_router
 from app.api.run_routes import router as run_router
+from app.services.staging_cleanup_service import run_staging_cleanup_loop
+from app.services.network_probe_service import run_network_probe_loop
 
 
 # =========================================================
-# LIFESPAN (background staging-DB cleanup)
+# LIFESPAN (background jobs)
+#   - staging-DB cleanup (hourly sweep)
+#   - Supabase network probe (daily at NETWORK_PROBE_TIME, default 11:00)
 # =========================================================
 @asynccontextmanager
 async def lifespan(app: FastAPI):
-    cleanup_task = asyncio.create_task(run_staging_cleanup_loop())
+    background_tasks = [
+        asyncio.create_task(run_staging_cleanup_loop(), name="staging-cleanup"),
+        asyncio.create_task(run_network_probe_loop(), name="network-probe"),
+    ]
     yield
-    cleanup_task.cancel()
-    try:
-        await cleanup_task
-    except asyncio.CancelledError:
-        pass
+    for task in background_tasks:
+        task.cancel()
+    await asyncio.gather(*background_tasks, return_exceptions=True)
 
 
 app = FastAPI(title="Migration Engine", lifespan=lifespan)
@@ -75,7 +78,6 @@ app.include_router(file_migration_router)
 app.include_router(auth_router, prefix="/api/auth", tags=["Auth"])
 app.include_router(crm_router, prefix="/api/crm", tags=["CRM Connections"])
 app.include_router(validation_router)
-app.include_router(file_migration_router)
 app.include_router(run_router)
 
 

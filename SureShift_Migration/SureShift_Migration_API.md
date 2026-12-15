@@ -1,8 +1,42 @@
 # SureShift — API Reference
 
-REST + WebSocket endpoints, grouped by route file. All routes require an authenticated user; REST routes use `current_user = Depends(get_current_user)`, WebSocket routes take an `authToken` in the first message payload and validate it manually against Supabase.
+REST + WebSocket endpoints, grouped by route file. Protected REST routes use `current_user = Depends(get_current_user)`; `/ws/migrate` and `/ws/validate-stream` validate an `authToken` in their first JSON message. Auth endpoints and `POST /api/python/extract-headers` are public. Use HTTPS/WSS outside local development.
 
 For domain terms used below (dedupe key, self/cross-reference, staging session, etc.), see `GLOSSARY.md`. For the system this API sits in front of, see `ARCHITECTURE.md`.
+
+---
+
+## auth_routes.py
+
+These routes are mounted under `/api/auth`.
+
+| Method and path | Request | Notes |
+|---|---|---|
+| `POST /api/auth/signup` | `{"email","password","full_name"}` | Creates a Supabase Auth user |
+| `POST /api/auth/login` | `{"email","password"}` | Returns access token, refresh token, and user profile |
+| `POST /api/auth/refresh` | `{"refresh_token"}` | Exchanges the refresh token for a new session |
+| `POST /api/auth/logout` | No body | Signs out the current Supabase client |
+| `POST /api/auth/forgot-password` | `{"email"}` | Sends password-reset email when applicable |
+| `PUT /api/auth/update-email` | `{"new_email"}` | Authenticated; sends email confirmation |
+
+## crm_routes.py
+
+These routes are mounted under `/api/crm`. Login URL endpoints require an authenticated SureShift user and return an external provider URL; provider callbacks store the CRM connection and redirect to the frontend.
+
+| Method and path | Parameters | Purpose |
+|---|---|---|
+| `GET /api/crm/auth/salesforce/login` | `side=source|target`, optional `environment=production|sandbox` | Start Salesforce PKCE OAuth |
+| `GET /api/crm/auth/salesforce/callback` | OAuth `code`, `state` | Salesforce callback |
+| `GET /api/crm/auth/zoho/login` | `side`, optional `region` (defaults to `IN`) | Start Zoho OAuth |
+| `GET /api/crm/auth/zoho/callback` | OAuth `code`, `state` | Zoho callback |
+| `GET /api/crm/auth/zendesk/login` | `side`, `subdomain` | Start Zendesk OAuth |
+| `GET /api/crm/auth/zendesk/callback` | OAuth `code`, `state` | Zendesk callback |
+| `GET /api/crm/auth/hubspot/login` | `side` | Start HubSpot OAuth |
+| `GET /api/crm/auth/hubspot/callback` | OAuth `code`, `state` | HubSpot callback |
+| `GET /api/crm/connections` | None | List connection status |
+| `DELETE /api/crm/connections/{side}` | `side=source|target` | Disconnect the selected slot |
+
+The `side` value selects the source or target slot. Connecting a new CRM replaces the current connection in that slot.
 
 ---
 
@@ -60,7 +94,7 @@ Run a scoped preview query against a CRM object before committing to a full extr
 
 ### `POST /api/metadata/ai-auto-map`
 
-Hybrid field-mapping pipeline: normalized-name exact match → token-overlap heuristic → `difflib` fuzzy match, with anything unresolved batched to the local Ollama embedding model.
+Hybrid field-mapping pipeline: exact-name and business-concept matches, lexical/type/picklist/role scoring, local Ollama semantic embeddings, and optional LLM reranking. Ollama is local; if it is unavailable the service can still produce non-semantic matches.
 
 **Body** (`AiAutoMapPayload`):
 ```json
@@ -74,11 +108,37 @@ Hybrid field-mapping pipeline: normalized-name exact match → token-overlap heu
 ```json
 {
   "mappings": [
-    {"sourceField": "Company", "targetField": "Name", "confidence": 1.0}
-  ]
+    {"sourceField": "Company", "targetField": "Name", "confidence": 0.94, "matchType": "concept", "reason": "Same business meaning"}
+  ],
+  "suggestions": [],
+  "unmappedRequired": []
 }
 ```
-`400` if either field array is empty. System fields (`id`, `createddate`, `hs_object_id`, `$state`, etc. — see `metadata_routes.py::restricted_targets`) and `reference`/`id`-typed fields are excluded from consideration before matching starts.
+`400` if either field array is empty. Restricted system fields and reference/ID fields are excluded from mapping candidates. Confidence is a composite score; review suggestions and lower-confidence mappings before running.
+
+### `GET /api/metadata/migrated-parents`
+
+Returns counts of parent objects that already have source-to-target ID mappings for the supplied CRM pair.
+
+Query parameters: `sourceCrm`, `targetCrm`.
+
+**Response:** `{"parents":{"Account":5}}`
+
+These mappings are local to the backend host and scoped by user, CRM pair, and CRM instance/org.
+
+### `POST /api/metadata/picklist-analyze`
+
+Dry-run preview of CSV values not present in the selected target object's picklists. This endpoint does not modify the target.
+
+```json
+{
+  "targetCrmId": "salesforce",
+  "targetObject": "Account",
+  "fields": [{"csvField": "Industry", "targetField": "Industry", "values": ["Retail", "New Value"]}]
+}
+```
+
+Returns `{"success":true,"fields":[...],"skipped":[...],"failed":[...]}`. `fields` is capped at 100 and each value list at 50,000; supported CRMs are controlled by `MultiCrmPicklistSyncService`.
 
 ---
 
@@ -114,7 +174,7 @@ For Excel, every sheet's header row is returned so the UI can prompt for a sheet
   "targetCrmId": "salesforce"
 }
 ```
-Processes the file in 10,000-row chunks through `process_validation_batch`, aggregating stats across chunks. This is a one-shot REST call (no staging DB, no session) — the person is meant to iterate on their mapping and re-call this until it looks right before using `/ws/validate-stream` for the staged, resumable version.
+Processes the file in 10,000-row chunks through `process_validation_batch`, aggregating stats across chunks. This is a one-shot REST call (no staging DB, no session); its valid/invalid records are returned to the frontend. `/ws/validate-stream` is a separate live-CRM validation flow that stages records in SQLite and supports revalidation.
 
 **Response:**
 ```json
@@ -148,7 +208,7 @@ JSON body, no file — re-runs validation over records already in memory client-
 
 ### `GET /api/validation/sessions`
 
-Lists up to 10 recoverable staging sessions (SQLite files under `SureShift_staging_databases/{crm}/{object}/{session_id}.db`), most recent first.
+Lists up to 10 recent validation staging sessions (SQLite files under `SureShift_staging_databases/{crm}/{object}/{session_id}.db`), most recent first. The backend runs an hourly cleanup sweep and deletes staging files older than seven days by default.
 
 **Response:**
 ```json
@@ -158,7 +218,7 @@ Lists up to 10 recoverable staging sessions (SQLite files under `SureShift_stagi
   ]
 }
 ```
-⚠️ Known gap (documented in the route's own docstring): this only requires *a* valid login, not that the session belongs to the caller — the staging path has no `user_id` in it. See `ARCHITECTURE.md` §6 / the route's docstring for the schema addition needed to close this.
+⚠️ **Ownership limitation:** this endpoint only requires a valid login; it cannot prove that a staging session belongs to the caller because the staging path/database has no session owner. The audit-download route has the same limitation. Do not expose these endpoints to untrusted users in a shared deployment without adding ownership checks.
 
 ---
 
@@ -171,10 +231,10 @@ The core migration driver. First message from the client is the full job payload
 ```json
 {
   "authToken": "...",
-  "sourceCrmId": "salesforce",
-  "targetCrmId": "zoho",
   "queue": [
     {
+      "sourceCrmId": "salesforce",
+      "targetCrmId": "zoho",
       "targetObject": "Contacts",
       "sourceObject": "Contact",
       "extractionQuery": "",
@@ -196,13 +256,23 @@ The core migration driver. First message from the client is the full job payload
 
 For a CSV-sourced job, set `sourceCrmId: "csv"` and include `sourceRecords: [...]` directly on the job instead of `sourceObject`/`extractionQuery` — `extract()` is skipped entirely for those.
 
+`migrationTimeFilter` on a job is an optional date-range object, typically `{"field":"LastModifiedDate","startDate":"2026-01-01","endDate":"2026-01-31","utcOffsetMinutes":330}`. It is translated to CRM-specific clauses and also applies to previews/prechecks where supported.
+
 Jobs are topologically sorted by reference dependency (`sort_jobs_by_dependency`, see `ARCHITECTURE.md` §4) before execution, which can inject synthetic `isPass3Patch` jobs for circular references. The server streams progress messages for the duration of the connection and closes it when the queue completes:
 
 ```json
 {"log": "[Contacts] Standard Sync: Injecting data stream into Zoho CRM...", "status": "Running"}
 ```
 
-No single final "done" response — the client tracks completion by connection close plus the accumulated log stream. Salesforce → Salesforce jobs with `migrateAttachments`/`migrateFiles: true` trigger a follow-on `SalesforceFileMigrator` pass after the object records succeed, keyed off each success record's `Target_Id`.
+For `mode:"start"`, the server returns a message containing `runId` before doing the work; persist it for recovery. Other modes require a `runId`:
+
+```json
+{"authToken":"...","mode":"resume","runId":"run_..."}
+{"authToken":"...","mode":"retry_failed","runId":"run_...","onlyQueued":true}
+{"authToken":"...","mode":"restart","runId":"run_...","acknowledgeDuplicates":true}
+```
+
+`resume` continues unsettled work; `retry_failed` forks a child run from a completed run; `restart` replays the saved configuration and may create duplicates. `includeFailed:true` on resume requeues failures. The websocket streams status/log messages and ends after the queue is complete or interrupted; persist the returned `runId` and use the run API below to inspect/recover work. File migration requested in a job uses the matching CRM adapters and checkpoints completed file IDs.
 
 ---
 
@@ -263,7 +333,7 @@ Downloads records from a staging session as CSV.
 | `session_id` | path | From a validate-stream response |
 | `type` | query, default `valid` | `valid` or (presumably) `invalid` — check `download_validation_audit` for the exact set of accepted values before relying on this |
 
-Rejects malformed/non-generated `session_id` values (`get_db_path`'s charset check — see `ARCHITECTURE.md` §4.2 refactor note in the migration doc for the hardening applied here).
+`type` accepts `valid` or `invalid`; invalid exports include a `Validation_Errors` column. Rejects malformed session IDs. See the staging-session ownership caveat above.
 
 ---
 
@@ -280,7 +350,7 @@ Cheap record-count check (e.g. to warn "you're about to migrate 40,000 records" 
 
 Silent token refresh on `401`, same pattern as every other metadata route.
 
-**Response:** `{"count": 1234}`
+**Response:** `{"count": 1234, "approximate": false}` (`approximate` can be true for scoped queries whose CRM query semantics may overcount).
 
 ---
 
@@ -288,7 +358,7 @@ Silent token refresh on `401`, same pattern as every other metadata route.
 
 ### `GET /api/migration-history`
 
-Lists the calling user's past migration sessions (one row per completed `/ws/migrate` run, written by `audit_service.py`), most recent first.
+Lists the calling user's past migration sessions, most recent first. Supports optional filters: `source_crm`, `target_crm`, `target_object`, `start_date`, and `end_date` (inclusive `YYYY-MM-DD`). Results are paged internally to avoid PostgREST's default row cap.
 
 **Response:**
 ```json
@@ -309,8 +379,67 @@ Lists the calling user's past migration sessions (one row per completed `/ws/mig
 
 ---
 
+### `GET /api/validation-history`
+
+Lists validation runs with the same optional filters as migration history. Returns `{"success":true,"history":[...]}` including validation counts and report URLs.
+
+### `GET /api/analytics/summary`
+
+Returns dashboard aggregates across migration and validation history, with the same filters. Response fields include `overview`, `byObject`, `byPathway`, `trend`, `topErrors`, and `validationByObject`.
+
+### `POST /api/migration-history/sync-pending`
+
+Attempts to upload locally spooled reports and complete pending history rows for the authenticated user. Requires the `Authorization: Bearer <Supabase access token>` header.
+
+---
+
+## run_routes.py
+
+All routes below require authentication. Runs are stored in local SQLite; access to a colleague's run is allowed only when the caller is connected to the same CRM org pair.
+
+| Method and path | Purpose |
+|---|---|
+| `GET /api/runs` | List the caller's runs |
+| `GET /api/runs/recoverable` | List unfinished/failed runs for the currently connected org pair, including eligible colleague runs |
+| `GET /api/runs/{run_id}` | Get summary, per-job progress, and job columns |
+| `GET /api/runs/{run_id}/failures` | Page through error/blocked records, optionally filtering by job, search, or error group |
+| `GET /api/runs/{run_id}/queued` | View rows queued for retry, including corrected-value diffs |
+| `PATCH /api/runs/{run_id}/records` | Edit up to 500 records and queue the edited rows for a subsequent retry/resume |
+| `POST /api/runs/{run_id}/records/requeue` | Requeue selected rows or all rows matching the supplied filter |
+| `POST /api/runs/{run_id}/records/discard` | Remove selected queued rows from retry |
+| `POST /api/runs/{run_id}/records/mass-update` | Set a field value across failed rows matching an error filter/group |
+| `POST /api/runs/{run_id}/cancel` | Request stop at the next migration segment boundary |
+
+`failures` accepts `state=error|blocked`, `jobIdx`, `search`, `errorKey`, `offset`, and `limit` (maximum 200). Requeue/discard request bodies support selected row references or `allMatching:true`; consult `run_routes.py` models for the full field constraints.
+
+## file_migration_routes.py
+
+These authenticated REST endpoints use registered file adapters for Salesforce, Zoho, Zendesk, and HubSpot.
+
+### `POST /api/migration/files/estimate`
+
+Estimate file migration API usage for supplied `parentIds`. Optional inputs include `sourceCrm`, `targetCrm`, `sourceObject`, file toggles, `safetyThreshold`, reserved call counts, and `strategy` (`rest` or `bulk_zip`). Response includes source/target budgets, estimated calls/file counts, safe scope, and whether acknowledgment is required.
+
+### `POST /api/migration/files/precheck`
+
+Estimate linked-file migration for a source object plus CRM-native query and optional `migrationTimeFilter`. Same budget response, scoped to records selected by that query.
+
+### `POST /api/migration/files/run`
+
+Runs file migration for an `idMap` (`source record ID` → `target record ID`). Requires `scope:"full"|"limited"|"cancel"`; limited scope also needs `safeRecordCount`. Supply `sourceCrm`/`targetCrm` and source/target object names where required by Zoho/HubSpot/Zendesk adapters. Pass previously migrated attachment/content-version IDs to resume an interrupted standalone file call. In an integrated `/ws/migrate` job, run checkpoints manage this state.
+
+## Staging maintenance
+
+### `POST /api/admin/staging/cleanup`
+
+Manually removes validation staging DB files older than `max_age_hours` (default seven days). Requires authentication; `max_age_hours` must be positive.
+
+### `GET /health`
+
+Unauthenticated process health check; returns `{"status":"ok"}`.
+
 ## Conventions across every endpoint
 
 - **Silent token refresh**: every route that calls out to a connected CRM tries the stored `access_token` first, and on a `401` calls `CrmService.refresh_crm_token(user_id, crm_type, role)` once before retrying. This is invisible to the frontend — it never sees a `401` from a CRM call unless the refresh token itself is also expired (in which case you get a `401` asking the user to reconnect).
-- **`role` is always `source` or `target`**, never inferred — a user can have one connection per CRM per role, so every metadata/extraction call needs to say which slot it means.
+- **`role` is always `source` or `target`**, never inferred — the user has active source and target connection slots, so every metadata/extraction call needs to say which slot it means.
 - **Two mapping key conventions** appear in request bodies throughout: `csvField`/`sfField` (CSV-sourced flow) and `sourceField`/`targetField` (CRM→CRM flow). Every backend consumer reads both; when building a new request body, prefer `sourceField`/`targetField` unless you're specifically feeding the CSV validation endpoints, which use `csvField`/`sfField` by convention.
