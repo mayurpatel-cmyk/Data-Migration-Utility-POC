@@ -1170,7 +1170,8 @@
       </div>
     </div>
 
-    <div class="status-card bg-white p-4 rounded-4 shadow-lg border border-primary-subtle" style="min-width: 400px;">
+    <div class="status-card bg-white p-4 rounded-4 shadow-lg border border-primary-subtle"
+      style="width: min(440px, calc(100vw - 32px));">
       <h4 class="fw-bold text-dark mb-2">Executing Data Migration</h4>
 
       <div class="active-job-highlight py-2 px-3 bg-primary-subtle rounded-pill mb-3">
@@ -1187,6 +1188,30 @@
       <p class="text-muted small mb-0">
         Processed {{ completedJobsCount }} of {{ migrationQueue.length }} objects
       </p>
+
+      <div class="mt-4 p-3 rounded-3 border text-start" style="background: #f7f9fc; border-color: #dce4ef !important;"
+        role="status" aria-live="polite">
+        <div class="d-flex justify-content-between align-items-start gap-3 mb-2">
+          <div>
+            <div class="text-muted small fw-semibold">Records processed</div>
+            <div class="fw-bold text-dark">
+              {{ migrationRecordProgress.processed | number }}
+              <span class="text-muted fw-normal">of {{ migrationRecordProgress.total | number }}</span>
+            </div>
+          </div>
+          <div class="text-end">
+            <div class="text-muted small fw-semibold">Elapsed time</div>
+            <div class="fw-bold text-dark font-monospace">{{ formatMigrationElapsed() }}</div>
+          </div>
+        </div>
+        <div class="progress" style="height: 6px;" role="progressbar"
+          [attr.aria-valuenow]="migrationRecordProgress.processed"
+          [attr.aria-valuemax]="migrationRecordProgress.total"
+          [attr.aria-label]="'Records processed: ' + migrationRecordProgress.processed + ' of ' + migrationRecordProgress.total">
+          <div class="progress-bar bg-primary"
+            [style.width.%]="migrationRecordProgressPercent"></div>
+        </div>
+      </div>
     </div>
   </div>
 </div>

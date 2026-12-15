@@ -1,0 +1,18 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="utf-8" />
+    <title>SureShift visual check</title>
+  </head>
+  <body>
+    <script>
+      localStorage.setItem('supabase_token', 'local-visual-check');
+      localStorage.setItem(
+        'supabase_user',
+        JSON.stringify({ id: 'visual-check', email: 'admin@example.invalid', full_name: 'Morgan Ellis' })
+      );
+      const route = new URLSearchParams(location.search).get('route') || '/connection';
+      location.replace(route);
+    </script>
+  </body>
+</html>

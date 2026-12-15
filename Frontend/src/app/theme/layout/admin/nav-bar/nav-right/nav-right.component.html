@@ -2,17 +2,18 @@
   <ul class="list-unstyled">
     <li>
       <div class="dropdown pc-h-item header-user-profile" ngbDropdown>
-        <a
+        <button
+          type="button"
           class="pc-head-link head-link-primary dropdown-toggle arrow-none me-0"
           data-bs-toggle="dropdown"
-          href="javascript:"
           ngbDropdownToggle
+          [attr.aria-label]="'Account menu for ' + (currentUser?.full_name || 'Guest')"
         >
           <img src="assets/images/user/310818.png" alt="user-image" class="user-avtar" />
           <span>
             <i class="ti ti-settings"></i>
           </span>
-        </a>
+        </button>
         <div class="dropdown-menu dropdown-user-profile dropdown-menu-end pc-h-dropdown" ngbDropdownMenu>
           <div class="dropdown-header">
   <h4>

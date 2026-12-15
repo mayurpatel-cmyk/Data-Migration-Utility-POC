@@ -1,3 +1,4 @@
+<a class="skip-link" href="#main-content">Skip to main content</a>
 <app-navigation
   class="coded-navbar pc-sidebar"
   [ngClass]="{
@@ -14,14 +15,20 @@
     <div class="coded-content">
       <div class="coded-inner-content">
         <div class="main-body">
-          <div class="page-wrapper">
-            <router-outlet />
-          </div>
+        <main id="main-content" class="page-wrapper" tabindex="-1">
+          <router-outlet />
+        </main>
         </div>
       </div>
     </div>
   </div>
-  <div class="pc-menu-overlay" (click)="closeMenu()" (keydown)="handleKeyDown($event)" tabindex="0"></div>
+  <button
+    type="button"
+    class="pc-menu-overlay"
+    aria-label="Close navigation menu"
+    (click)="closeMenu()"
+    (keydown)="handleKeyDown($event)"
+  ></button>
 </div>
 <footer class="pc-footer">
   <div class="footer-wrapper container-fluid">
@@ -29,16 +36,16 @@
       <div class="col my-1">
         <p class="m-0">
           Copyright &copy;
-          <a href="https://www.acldigital.com/" target="_blank">ACL DIGITAL</a>
+          <a href="https://www.acldigital.com/" target="_blank" rel="noopener noreferrer">ACL DIGITAL</a>
         </p>
       </div>
       <div class="col-auto my-1">
         <ul class="list-inline footer-link mb-0">
-          <li class="list-inline-item"><a href="https://www.acldigital.com/" target="_blank">Home</a></li>
+          <li class="list-inline-item"><a href="https://www.acldigital.com/" target="_blank" rel="noopener noreferrer">Home</a></li>
           <li class="list-inline-item">
-            <a href="https://www.acldigital.com/privacy-policy" target="_blank">Privacy Policy</a>
+            <a href="https://www.acldigital.com/privacy-policy" target="_blank" rel="noopener noreferrer">Privacy Policy</a>
           </li>
-          <li class="list-inline-item"><a href="https://www.acldigital.com/contact-us" target="_blank">Contact us</a></li>
+          <li class="list-inline-item"><a href="https://www.acldigital.com/contact-us" target="_blank" rel="noopener noreferrer">Contact us</a></li>
         </ul>
       </div>
     </div>

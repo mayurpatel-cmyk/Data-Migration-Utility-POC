@@ -1,20 +1,20 @@
 <style>
   :host {
-    --ink: #10131a;
-    --paper: #f6f7fb;
+    --ink: #17243b;
+    --paper: #f2f5fa;
     --surface: #ffffff;
-    --line: #e3e6ee;
-    --muted: #6b7280;
-    --source: #2f5d9e;
-    --source-soft: #eaf0fa;
-    --target: #0f9e8e;
-    --target-soft: #e6f7f4;
-    --success: #1a9c6b;
-    --success-soft: #e7f7ef;
-    --warn: #b5650d;
-    --warn-soft: #fbf0e2;
-    --lookup: #7c3aed;
-    --lookup-soft: #f3effe;
+    --line: #dce4ef;
+    --muted: #5a6a83;
+    --source: #b54251;
+    --source-soft: #fceef0;
+    --target: #14785c;
+    --target-soft: #e8f5ef;
+    --success: #14785c;
+    --success-soft: #e8f5ef;
+    --warn: #8b550d;
+    --warn-soft: #fff4df;
+    --lookup: #356bd1;
+    --lookup-soft: #eaf1ff;
     font-family: 'Inter', -apple-system, sans-serif;
   }
 
@@ -78,6 +78,28 @@
     height: 28px;
     width: auto;
     object-fit: contain;
+  }
+
+  .migration-runtime-panel {
+    width: min(460px, calc(100vw - 40px));
+    margin: 1.25rem auto 0;
+    padding: 1rem;
+    text-align: left;
+    background: #f7f9fc;
+    border: 1px solid var(--line);
+    border-radius: 12px;
+  }
+
+  .migration-runtime-value {
+    color: var(--ink);
+    font-weight: 700;
+    font-variant-numeric: tabular-nums;
+  }
+
+  @media (max-width: 480px) {
+    .migration-runtime-panel {
+      padding: 0.8rem;
+    }
   }
 
   .btn-hover-lift-primary:hover:not(:disabled) {
@@ -277,7 +299,7 @@
 
   .preview-row-index-cell {
     background-color: #fafbfc !important;
-    color: #b0b8c1 !important;
+    color: #5a6a83 !important;
     font-weight: 700;
     font-size: 0.72rem;
     font-family: inherit;
@@ -663,14 +685,14 @@
     --rv-ink: #141a26;
     --rv-soft: #f4f6fb;
     --rv-line: #e6e9f2;
-    --rv-muted: #6b7385;
-    --rv-brand: #4f46e5;
-    --rv-brand-2: #7c3aed;
-    --rv-red: #e5484d;     --rv-red-soft: #fff0f0;
-    --rv-amber: #c77700;   --rv-amber-soft: #fff6e5;
-    --rv-blue: #2f6fd6;    --rv-blue-soft: #eaf2ff;
-    --rv-violet: #7c3aed;  --rv-violet-soft: #f3edff;
-    --rv-green: #12a06a;   --rv-green-soft: #e8f8f1;
+    --rv-muted: #52637d;
+    --rv-brand: #356bd1;
+    --rv-brand-2: #244e9b;
+    --rv-red: #a33340;     --rv-red-soft: #fff0f0;
+    --rv-amber: #7a4a0b;   --rv-amber-soft: #fff4df;
+    --rv-blue: #2857b0;    --rv-blue-soft: #eaf1ff;
+    --rv-violet: #5e59a7;  --rv-violet-soft: #f0effb;
+    --rv-green: #0b5b44;   --rv-green-soft: #e8f5ef;
     border-radius: 18px !important;
     border: 1px solid rgba(20, 26, 38, .08) !important;
     box-shadow: 0 30px 80px -20px rgba(20, 26, 38, .45), 0 8px 24px rgba(20, 26, 38, .12) !important;
@@ -1230,6 +1252,196 @@
 
   /* scroll clearance so the dock never covers the last mapping rows / Actions column */
   .rv-dock-spacer { height: 84px; flex-shrink: 0; }
+
+  /* API mapping workspace */
+  .api-mapping-header {
+    border-color: var(--line) !important;
+    box-shadow: 0 8px 26px rgba(16, 37, 74, 0.06) !important;
+  }
+
+  .api-mapping-header > .p-3 {
+    row-gap: 12px !important;
+  }
+
+  .api-entity-picker {
+    min-width: 0;
+  }
+
+  .api-entity-control {
+    min-height: 40px;
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 10px;
+    box-shadow: 0 1px 2px rgba(16, 37, 74, 0.04);
+  }
+
+  .api-workspace {
+    align-items: stretch;
+    min-height: clamp(600px, calc(100vh - 245px), 860px);
+  }
+
+  .api-source-column,
+  .api-mapping-column {
+    min-width: 0;
+    min-height: 0;
+  }
+
+  .api-source-column {
+    display: flex;
+    flex-direction: column;
+  }
+
+  .api-query-card,
+  .api-preview-card,
+  .api-mapping-card,
+  .api-execution-card {
+    border: 1px solid var(--line) !important;
+    border-radius: 14px !important;
+    box-shadow: 0 4px 14px rgba(16, 37, 74, 0.045) !important;
+  }
+
+  .api-query-card,
+  .api-preview-card {
+    overflow: hidden;
+  }
+
+  .api-query-card .card-header,
+  .api-preview-card .card-header,
+  .api-mapping-card > .card-header,
+  .api-execution-card > .card-header {
+    border-color: var(--line) !important;
+  }
+
+  .api-preview-card {
+    min-height: 0;
+  }
+
+  .api-mapping-card {
+    height: 100% !important;
+    min-height: 0 !important;
+    overflow: hidden;
+  }
+
+  .api-execution-card {
+    height: auto !important;
+    min-height: 250px;
+  }
+
+  .api-mapping-card .mapping-table-container {
+    border-color: var(--line);
+    border-radius: 10px;
+  }
+
+  .api-mapping-header :focus-visible,
+  .api-workspace :focus-visible,
+  .api-execution-card :focus-visible {
+    outline: 3px solid rgba(53, 107, 209, 0.35);
+    outline-offset: 2px;
+  }
+
+  @media (max-width: 1199.98px) {
+    .api-workspace {
+      min-height: 0;
+    }
+
+    .api-workspace > .api-source-column,
+    .api-workspace > .api-mapping-column {
+      flex: 0 0 100%;
+      max-width: 100%;
+    }
+
+    .api-source-column {
+      height: auto !important;
+      min-height: 0 !important;
+    }
+
+    .api-preview-card {
+      min-height: 460px;
+    }
+
+    .api-mapping-card {
+      height: min(78vh, 860px) !important;
+      min-height: 620px !important;
+    }
+  }
+
+  @media (max-width: 767.98px) {
+    .api-mapping-header {
+      position: relative;
+      top: auto;
+    }
+
+    .api-mapping-header > .p-3 {
+      align-items: stretch !important;
+    }
+
+    .api-mapping-header > .p-3 > .api-entity-picker {
+      flex: 1 1 calc(50% - 12px);
+      align-items: flex-start !important;
+      flex-direction: column;
+      width: 100%;
+    }
+
+    .api-entity-picker > .position-relative {
+      width: 100% !important;
+    }
+
+    .api-entity-transition {
+      display: none;
+    }
+
+    .api-mapping-header > .p-3 > .border-start {
+      margin-left: 0 !important;
+    }
+
+    .api-preview-card {
+      min-height: 380px;
+    }
+
+    .api-mapping-card {
+      height: 72vh !important;
+      min-height: 560px !important;
+    }
+
+    .api-execution-card {
+      min-height: 0;
+    }
+
+    .api-execution-card .card-body {
+      flex-wrap: wrap;
+      overflow: visible !important;
+    }
+
+    .api-execution-card .card-body > .bg-light {
+      flex-direction: row !important;
+      min-width: 100% !important;
+      justify-content: flex-start !important;
+      border-right: 0 !important;
+      border-bottom: 1px solid var(--line);
+    }
+  }
+
+  @media (max-width: 480px) {
+    .api-mapping-header > .p-3 > .api-entity-picker {
+      flex-basis: 100%;
+    }
+
+    .api-workspace {
+      margin-left: -0.5rem;
+      margin-right: -0.5rem;
+    }
+
+    .api-preview-card .card-header {
+      align-items: flex-start !important;
+      gap: 8px;
+      flex-direction: column;
+    }
+
+    .api-execution-card .card-body > .bg-light {
+      flex-wrap: wrap;
+    }
+  }
 </style>
 
 @if (isGlobalLoading) {
@@ -1241,10 +1453,40 @@
   </div>
   <h3 class="fw-bold text-dark loading-text-glow">{{ globalLoadingText || 'Processing...' }}</h3>
   <p class="text-muted fw-medium">{{ globalLoadingSubText || 'Please wait...' }}</p>
+  @if (isMigrationRunning) {
+  <div class="migration-runtime-panel" role="status" aria-live="polite">
+    <div class="d-flex justify-content-between align-items-start gap-3 mb-2">
+      <div>
+        <div class="small fw-semibold" style="color: var(--muted);">Records processed</div>
+        @if (migrationProgressAvailable) {
+        <div class="migration-runtime-value">
+          {{ migrationRecordProgress.processed | number }}
+          <span class="fw-normal" style="color: var(--muted);">of {{ migrationRecordProgress.total | number }}</span>
+        </div>
+        } @else {
+        <div class="small migration-runtime-value">Loading source record count...</div>
+        }
+      </div>
+      <div class="text-end">
+        <div class="small fw-semibold" style="color: var(--muted);">Elapsed time</div>
+        <div class="migration-runtime-value font-monospace">{{ formatMigrationElapsed() }}</div>
+      </div>
+    </div>
+    @if (migrationProgressAvailable) {
+    <div class="progress" style="height: 6px;" role="progressbar"
+      [attr.aria-valuenow]="migrationRecordProgress.processed"
+      [attr.aria-valuemax]="migrationRecordProgress.total"
+      [attr.aria-label]="'Records processed: ' + migrationRecordProgress.processed + ' of ' + migrationRecordProgress.total">
+      <div class="progress-bar" style="background: var(--target);"
+        [style.width.%]="migrationRecordProgressPercent"></div>
+    </div>
+    }
+  </div>
+  }
 </div>
 }
 
-<div class="mb-3 sticky-header-card"
+<div class="mb-3 sticky-header-card api-mapping-header"
   style="background: var(--surface); border: 1px solid var(--line); border-radius: 14px; box-shadow: 0 1px 2px rgba(16,19,26,0.04);">
   <div class="p-3 d-flex flex-wrap align-items-center gap-3">
     <div class="d-flex align-items-center gap-2 me-auto">
@@ -1267,10 +1509,10 @@
       </div>
     </div>
 
-    <div class="d-flex align-items-center gap-2">
+    <div class="d-flex align-items-center gap-2 api-entity-picker">
       <label class="small fw-bold mb-0 text-nowrap" style="color: var(--muted);">Source Entity:</label>
       <div class="position-relative" (click)="$event.stopPropagation()" style="width: 230px;">
-        <div class="cursor-pointer"
+        <div class="cursor-pointer api-entity-control"
           style="border: 1.5px solid var(--line); border-radius: 9px; padding: 6px 12px; font-size: 0.875rem; font-weight: 500; background: var(--surface); transition: border-color .15s ease;"
           [style.color]="!selectedSourceObject ? 'var(--muted)' : 'var(--ink)'"
           [style.border-color]="selectedSourceObject ? 'var(--source)' : 'var(--line)'"
@@ -1304,12 +1546,12 @@
       </div>
     </div>
 
-    <div style="color: var(--muted);"><i class="feather icon-arrow-right"></i></div>
+    <div class="api-entity-transition" style="color: var(--muted);"><i class="feather icon-arrow-right"></i></div>
 
-    <div class="d-flex align-items-center gap-2">
+    <div class="d-flex align-items-center gap-2 api-entity-picker">
       <label class="small fw-bold mb-0 text-nowrap" style="color: var(--muted);">Target Object:</label>
       <div class="position-relative" (click)="$event.stopPropagation()" style="width: 230px;">
-        <div class="cursor-pointer"
+        <div class="cursor-pointer api-entity-control"
           style="border: 1.5px solid var(--line); border-radius: 9px; padding: 6px 12px; font-size: 0.875rem; font-weight: 500; background: var(--surface); transition: border-color .15s ease;"
           [style.color]="!selectedTargetObject ? 'var(--muted)' : 'var(--ink)'"
           [style.border-color]="selectedTargetObject ? 'var(--target)' : 'var(--line)'"
@@ -1396,9 +1638,9 @@
 
 
 @if (selectedSourceObject && selectedTargetObject) {
-<div class="row g-3 mb-3 animate__animated animate__fadeIn" style="overflow-x: hidden;">
-  <div class="col-xl-5 col-lg-6 d-flex flex-column" style="min-width: 0; height: 98vh; min-height: 750px;">
-    <div class="card shadow-sm border-0 bg-light mb-3 flex-shrink-0">
+<div class="row g-3 mb-3 animate__animated animate__fadeIn api-workspace" style="overflow-x: hidden;">
+  <div class="col-xl-5 col-lg-6 d-flex flex-column api-source-column">
+    <div class="card shadow-sm border-0 bg-light mb-3 flex-shrink-0 api-query-card">
       <div class="card-header bg-white py-2 border-bottom d-flex align-items-center gap-2">
         <i class="feather {{ queryContext.icon }} text-warning"></i>
         <h6 class="m-0 fw-bold text-dark">{{ queryContext.title }}</h6>
@@ -1555,7 +1797,7 @@
       </div>
     </div>
 
-    <div class="card shadow-sm border-0 d-flex flex-column flex-grow-1"
+    <div class="card shadow-sm border-0 d-flex flex-column flex-grow-1 api-preview-card"
       style="min-height: 0; overflow: hidden; border-radius: 0.75rem;">
       <div
         class="card-header bg-white py-3 border-bottom flex-shrink-0 d-flex justify-content-between align-items-center">
@@ -1658,8 +1900,8 @@
     </div>
   </div>
 
-  <div class="col-xl-7 col-lg-6" style="min-width: 0;">
-    <div class="card shadow-sm border-0 bg-light d-flex flex-column" style="height: 98vh; min-height: 750px;">
+  <div class="col-xl-7 col-lg-6 api-mapping-column">
+    <div class="card shadow-sm border-0 bg-light d-flex flex-column api-mapping-card">
 
       <div class="card-header bg-white py-2 border-bottom flex-shrink-0">
         <div class="d-flex justify-content-between align-items-center mb-1">
@@ -2644,9 +2886,9 @@
 </div>
 }
 
-<div id="execution-terminal" class="row mb-4 animate__animated animate__fadeInUp">
+<div id="execution-terminal" class="row mb-4 animate__animated animate__fadeInUp api-execution">
   <div class="col-sm-12">
-    <div class="card shadow-sm border-0 d-flex flex-column" style="height: 250px;">
+    <div class="card shadow-sm border-0 d-flex flex-column api-execution-card" style="height: 250px;">
       <div class="card-header bg-white py-2 border-bottom flex-shrink-0">
         <h6 class="m-0 fw-bold text-dark">Results & Execution</h6>
       </div>

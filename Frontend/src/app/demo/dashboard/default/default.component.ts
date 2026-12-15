@@ -108,6 +108,11 @@ export class DefaultComponent implements OnInit, OnDestroy {
 
   activeJobStatus: string = '';
   completedJobsCount: number = 0;
+  migrationRecordProgress = { processed: 0, total: 0 };
+  private migrationProgressByJob: Record<number, { processed: number; total: number }> = {};
+  elapsedMigrationSeconds = 0;
+  private migrationTimer: ReturnType<typeof setInterval> | null = null;
+  private migrationStartedAt = 0;
 
   targetCrmId: string = 'salesforce';
   sourceCrmId: string = 'csv';
@@ -1174,6 +1179,7 @@ export class DefaultComponent implements OnInit, OnDestroy {
 
   ngOnDestroy(): void {
     this.destroyed = true;
+    this.stopMigrationTimer();
     this.stopReviewDrag?.();
   }
 
@@ -1738,6 +1744,9 @@ export class DefaultComponent implements OnInit, OnDestroy {
       if (result.isConfirmed) {
         this.isMigrating = true;
         this.completedJobsCount = 0;
+        this.migrationRecordProgress = { processed: 0, total: totalRows };
+        this.migrationProgressByJob = {};
+        this.elapsedMigrationSeconds = 0;
         this.activeJobStatus = `Initializing live connection to server...`;
         this.cdr.detectChanges();
 
@@ -1748,6 +1757,7 @@ export class DefaultComponent implements OnInit, OnDestroy {
             const ws = new WebSocket(wsUrl);
 
             ws.onopen = () => {
+              this.startMigrationTimer();
               this.activeJobStatus = `Connection established. Preparing payload...`;
               this.cdr.detectChanges();
 
@@ -1780,6 +1790,17 @@ export class DefaultComponent implements OnInit, OnDestroy {
             ws.onmessage = (event) => {
               const data = JSON.parse(event.data);
 
+              if (data.progress && Number.isInteger(data.progress.jobIndex)) {
+                const { jobIndex, processed, total } = data.progress;
+                if (Number.isFinite(processed) && Number.isFinite(total)) {
+                  this.migrationProgressByJob[jobIndex] = { processed, total };
+                  this.migrationRecordProgress.processed = Object.values(this.migrationProgressByJob)
+                    .reduce((sum, progress) => sum + progress.processed, 0);
+                }
+                this.cdr.detectChanges();
+                return;
+              }
+
               this.activeJobStatus = data.log;
 
               if (data.log.includes('Completed:')) {
@@ -1790,6 +1811,7 @@ export class DefaultComponent implements OnInit, OnDestroy {
 
               if (data.status === 'Finished' || data.status === 'Failed') {
                 this.isMigrating = false;
+                this.stopMigrationTimer();
 
                 if (data.successData || data.errorData) {
                   this.successfulRecords = data.successData || [];
@@ -1816,6 +1838,7 @@ export class DefaultComponent implements OnInit, OnDestroy {
 
             ws.onerror = (error) => {
               this.isMigrating = false;
+              this.stopMigrationTimer();
               this.toastr.error('Lost connection to the migration server.', 'Network Error');
               this.activeJobStatus = 'Connection Error';
               this.cdr.detectChanges();
@@ -1824,6 +1847,7 @@ export class DefaultComponent implements OnInit, OnDestroy {
             ws.onclose = (event) => {
               if (this.isMigrating) {
                 this.isMigrating = false;
+                this.stopMigrationTimer();
                 this.toastr.warning('The server closed the connection unexpectedly.', 'Disconnected');
                 this.cdr.detectChanges();
               }
@@ -1831,12 +1855,43 @@ export class DefaultComponent implements OnInit, OnDestroy {
           },
           error: () => {
             this.isMigrating = false;
+            this.stopMigrationTimer();
             this.toastr.error('Authentication expired. Please log in again.');
             this.router.navigate(['/login']);
           }
         });
       }
     });
+  }
+
+  get migrationRecordProgressPercent(): number {
+    if (!this.migrationRecordProgress.total) return 0;
+    return Math.min(100, (this.migrationRecordProgress.processed / this.migrationRecordProgress.total) * 100);
+  }
+
+  formatMigrationElapsed(): string {
+    const hours = Math.floor(this.elapsedMigrationSeconds / 3600);
+    const minutes = Math.floor((this.elapsedMigrationSeconds % 3600) / 60);
+    const seconds = this.elapsedMigrationSeconds % 60;
+    return [hours, minutes, seconds].map((part) => String(part).padStart(2, '0')).join(':');
+  }
+
+  private startMigrationTimer(): void {
+    this.stopMigrationTimer();
+    this.migrationStartedAt = Date.now();
+    this.elapsedMigrationSeconds = 0;
+    this.migrationTimer = setInterval(() => {
+      this.elapsedMigrationSeconds = Math.floor((Date.now() - this.migrationStartedAt) / 1000);
+      this.cdr.detectChanges();
+    }, 1000);
+  }
+
+  private stopMigrationTimer(): void {
+    if (this.migrationTimer) {
+      clearInterval(this.migrationTimer);
+      this.migrationTimer = null;
+      this.elapsedMigrationSeconds = Math.floor((Date.now() - this.migrationStartedAt) / 1000);
+    }
   }
 
   showMigrationInstructions() {

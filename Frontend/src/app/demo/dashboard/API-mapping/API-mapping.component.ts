@@ -316,6 +316,12 @@ export class ApiMappingComponent implements OnInit, OnDestroy {
   isGlobalLoading: boolean = false;
   globalLoadingText: string = 'Loading...';
   globalLoadingSubText: string = 'Please wait...';
+  isMigrationRunning = false;
+  migrationRecordProgress = { processed: 0, total: 0 };
+  migrationProgressAvailable = false;
+  elapsedMigrationSeconds = 0;
+  private migrationTimer: ReturnType<typeof setInterval> | null = null;
+  private migrationStartedAt = 0;
   // CRM Identifiers from previous step
   sourceCrmId: string = '';
   targetCrmId: string = '';
@@ -717,6 +723,8 @@ private showSchemaLoader(): void {
     this.migrationSocket = null;
     this.isLoading = false;
     this.isGlobalLoading = false;
+    this.isMigrationRunning = false;
+    this.stopMigrationTimer();
     this.isValidating = false;
     this.pendingFileMigrationBudget = null;
 
@@ -731,6 +739,8 @@ private showSchemaLoader(): void {
 
   ngOnDestroy() {
     this.destroyed = true;
+    this.isMigrationRunning = false;
+    this.stopMigrationTimer();
     if (this.vFlushTimer) clearTimeout(this.vFlushTimer);
     if (this.migLogTimer) clearTimeout(this.migLogTimer);
     clearTimeout(this.lockRefreshTimer);
@@ -6140,9 +6150,58 @@ onReviewPanelDrag(event: MouseEvent): void {
     }, ApiMappingComponent.UI_FLUSH_MS);
   }
 
+  get migrationRecordProgressPercent(): number {
+    if (!this.migrationRecordProgress.total) return 0;
+    return Math.min(100, (this.migrationRecordProgress.processed / this.migrationRecordProgress.total) * 100);
+  }
+
+  formatMigrationElapsed(): string {
+    const hours = Math.floor(this.elapsedMigrationSeconds / 3600);
+    const minutes = Math.floor((this.elapsedMigrationSeconds % 3600) / 60);
+    const seconds = this.elapsedMigrationSeconds % 60;
+    return [hours, minutes, seconds].map((part) => String(part).padStart(2, '0')).join(':');
+  }
+
+  private startMigrationTimer(): void {
+    this.stopMigrationTimer();
+    this.migrationStartedAt = Date.now();
+    this.elapsedMigrationSeconds = 0;
+    this.migrationTimer = setInterval(() => {
+      this.elapsedMigrationSeconds = Math.floor((Date.now() - this.migrationStartedAt) / 1000);
+      this.cdr.detectChanges();
+    }, 1000);
+  }
+
+  private stopMigrationTimer(): void {
+    if (this.migrationTimer) {
+      clearInterval(this.migrationTimer);
+      this.migrationTimer = null;
+      this.elapsedMigrationSeconds = Math.floor((Date.now() - this.migrationStartedAt) / 1000);
+    }
+  }
+
+  private updateMigrationProgress(progress: any): void {
+    if (!Number.isInteger(progress?.processed) || !Number.isInteger(progress?.total)) return;
+    this.migrationProgressAvailable = true;
+    this.migrationRecordProgress = {
+      processed: Math.max(0, Math.min(progress.processed, progress.total)),
+      total: Math.max(0, progress.total)
+    };
+    this.cdr.detectChanges();
+  }
+
   private openMigrationSocket(payload: any): void {
     this.canResume = false;
     this.canRetryFailed = false;
+    this.isMigrationRunning = true;
+    this.migrationProgressAvailable = false;
+    if (!payload.mode) {
+      this.migrationRecordProgress = {
+        processed: 0,
+        total: this.selectedSourceObjectCount || 0
+      };
+    }
+    this.startMigrationTimer();
     void this.refreshRecoverableRuns();
     if (!payload.mode) {
       // a brand-new run: Resume / Retry must never target the previous one
@@ -6174,6 +6233,11 @@ onReviewPanelDrag(event: MouseEvent): void {
         return;
       }
 
+      if (parsed.progress) {
+        this.zone.run(() => this.updateMigrationProgress(parsed.progress));
+        return;
+      }
+
       this.zone.run(() => {
         this.drainMigrationLogs();
         const data = parsed;
@@ -6191,6 +6255,8 @@ onReviewPanelDrag(event: MouseEvent): void {
 
         if (data.status === 'Interrupted' || data.status === 'Cancelled') {
           this.isGlobalLoading = false;
+          this.isMigrationRunning = false;
+          this.stopMigrationTimer();
           this.canResume = data.status === 'Interrupted' && !!data.resumable;
           if (data.status === 'Cancelled') this.forgetRun();
           Swal.fire({
@@ -6219,7 +6285,15 @@ onReviewPanelDrag(event: MouseEvent): void {
 
         if (data.status === 'Failed' && /Run not found/i.test(data.log || '')) {
           this.isGlobalLoading = false;
+          this.isMigrationRunning = false;
+          this.stopMigrationTimer();
           this.handleStaleRun(this.currentRunId || undefined);
+        }
+
+        if (data.status === 'Failed') {
+          this.isGlobalLoading = false;
+          this.isMigrationRunning = false;
+          this.stopMigrationTimer();
         }
 
         if (data.status === 'AwaitingFileMigrationApproval' && data.fileMigrationBudget) {
@@ -6248,6 +6322,8 @@ onReviewPanelDrag(event: MouseEvent): void {
 
           if (data.status === 'Finished') {
             this.isGlobalLoading = false;
+            this.isMigrationRunning = false;
+            this.stopMigrationTimer();
             const successCount = data.successData ? data.successData.length : 0;
             const errorCount = data.errorData ? data.errorData.length : 0;
             const skippedCount = data.skippedData ? data.skippedData.length : 0;
@@ -6340,6 +6416,8 @@ onReviewPanelDrag(event: MouseEvent): void {
         this.drainMigrationLogs();
         if (this.migrationSocket === ws) this.migrationSocket = null;
         this.isGlobalLoading = false;
+        this.isMigrationRunning = false;
+        this.stopMigrationTimer();
         this.logMessages.push('FATAL: Connection to migration engine lost or refused.');
         this.jobStatus = 'Failed';
         this.canResume = !!this.currentRunId;
@@ -6355,6 +6433,8 @@ onReviewPanelDrag(event: MouseEvent): void {
         this.drainMigrationLogs();
         if (this.migrationSocket === ws) this.migrationSocket = null;
         this.isGlobalLoading = false;
+        this.isMigrationRunning = false;
+        this.stopMigrationTimer();
         if (this.jobStatus === 'Running' || this.jobStatus === 'Initializing...') {
           this.jobStatus = 'Disconnected';
           this.canResume = !!this.currentRunId;

@@ -18,7 +18,7 @@ export interface NavigationItem {
 export const NavigationItems: NavigationItem[] = [
    {
   id: 'connection',
-  title: 'Connection',
+  title: 'Connections',
   type: 'item',
   url: '/connection', // This must match the path in AppRoutingModule
   icon: 'ti ti-plug',
@@ -51,7 +51,7 @@ export const NavigationItems: NavigationItem[] = [
 //   },
   {
     id: 'migration-dashboard',
-    title: 'Migration Dashboard',
+    title: 'Analytics',
     type: 'item',
     url: '/migration-dashboard',
     icon: 'ti ti-chart-bar',
@@ -59,7 +59,7 @@ export const NavigationItems: NavigationItem[] = [
   },
   {
     id: 'migration-history',
-    title: 'Migration History',
+    title: 'Run history',
     type: 'item',
     url: '/migration-history',
     icon: 'ti ti-history', 
@@ -67,7 +67,7 @@ export const NavigationItems: NavigationItem[] = [
   },
   {
     id: 'migration-docs',
-    title: 'Migration-Guide',
+    title: 'Migration guide',
     type: 'item',
     url: '/migration-docs',
     icon: 'ti ti-book', 

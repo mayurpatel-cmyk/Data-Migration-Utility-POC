@@ -1,0 +1,250 @@
+{
+  "schemaVersion": 2,
+  "generatedAt": "2026-12-14T12:12:58+05:30",
+  "title": "Design System: SureShift",
+  "extensions": {
+    "colorMeta": {
+      "primary": {
+        "role": "primary",
+        "displayName": "Signal Blue",
+        "canonical": "#356bd1",
+        "tonalRamp": ["#030a1d", "#031c51", "#033188", "#194db0", "#366cd2", "#538bf4", "#9abeff", "#e6effe"]
+      },
+      "navy": {
+        "role": "brand frame",
+        "displayName": "Midnight Navy",
+        "canonical": "#10254a",
+        "tonalRamp": ["#070b13", "#152137", "#243a5f", "#3d557e", "#59729d", "#7690bd", "#a7bfe8", "#e9eff8"]
+      },
+      "navy-deep": {
+        "role": "workspace chrome",
+        "displayName": "Deep Navy",
+        "canonical": "#0a1935",
+        "tonalRamp": ["#080b11", "#182233", "#2a3a58", "#435576", "#5f7294", "#7b90b4", "#acbfdf", "#eaeff6"]
+      },
+      "navy-active": {
+        "role": "selected navigation",
+        "displayName": "Active Navy",
+        "canonical": "#1b3767",
+        "tonalRamp": ["#080b13", "#152137", "#263a5f", "#3f557e", "#5b729d", "#7890bd", "#a9bfe8", "#e9eff8"]
+      },
+      "source": {
+        "role": "source stage",
+        "displayName": "Source Coral",
+        "canonical": "#cc5360",
+        "tonalRamp": ["#180406", "#440411", "#72011f", "#982136", "#ba4251", "#dd626e", "#fda0a5", "#ffe8e9"]
+      },
+      "mapping": {
+        "role": "mapping stage",
+        "displayName": "Mapping Cobalt",
+        "canonical": "#356bd1",
+        "tonalRamp": ["#030a1d", "#031c51", "#033188", "#194db0", "#366cd2", "#538bf4", "#9abeff", "#e6effe"]
+      },
+      "checks": {
+        "role": "validation stage",
+        "displayName": "Check Amber",
+        "canonical": "#a96a16",
+        "tonalRamp": ["#130801", "#321c01", "#543102", "#77490b", "#9f6103", "#c07f32", "#ebb173", "#f9ecdf"]
+      },
+      "completion": {
+        "role": "completion stage",
+        "displayName": "Completion Green",
+        "canonical": "#14785c",
+        "tonalRamp": ["#020e09", "#01291d", "#034634", "#0e644c", "#268467", "#4aa284", "#86d0b4", "#e4f3ec"]
+      },
+      "ink": {
+        "role": "primary text",
+        "displayName": "Ink",
+        "canonical": "#17243b",
+        "tonalRamp": ["#080b10", "#1a222f", "#2d3b52", "#475670", "#62728e", "#7f90ad", "#afbfd9", "#ebeff4"]
+      },
+      "muted": {
+        "role": "supporting text",
+        "displayName": "Muted Slate",
+        "canonical": "#5a6a83",
+        "tonalRamp": ["#080b10", "#1a222f", "#2d3b51", "#47566e", "#62728c", "#7f90ab", "#afbfd7", "#ebeff4"]
+      },
+      "paper": {
+        "role": "page canvas",
+        "displayName": "Ice Paper",
+        "canonical": "#f2f5fa",
+        "tonalRamp": ["#0b0b0c", "#202224", "#383b3e", "#535559", "#6f7276", "#8d8f94", "#bbbec2", "#eeeeef"]
+      },
+      "surface": {
+        "role": "cards and forms",
+        "displayName": "Surface White",
+        "canonical": "#ffffff",
+        "tonalRamp": ["#0b0b0b", "#222222", "#3a3a3a", "#555555", "#717171", "#8f8f8f", "#bebebe", "#eeeeee"]
+      },
+      "line": {
+        "role": "boundaries",
+        "displayName": "Line Gray",
+        "canonical": "#dce4ef",
+        "tonalRamp": ["#0a0b0d", "#1e2227", "#353b43", "#4f565f", "#6b727c", "#88909a", "#b8bec7", "#edeef0"]
+      },
+      "source-soft": {
+        "role": "source stage surface",
+        "displayName": "Source Soft",
+        "canonical": "#fceef0",
+        "tonalRamp": ["#0d0a0b", "#262021", "#423739", "#5d5254", "#7a6e70", "#988b8d", "#c6babc", "#f0eeee"]
+      },
+      "mapping-soft": {
+        "role": "mapping stage surface",
+        "displayName": "Mapping Soft",
+        "canonical": "#eaf1ff",
+        "tonalRamp": ["#0a0b0d", "#1f2228", "#353b45", "#505561", "#6c727e", "#898f9c", "#b8bec9", "#edeff1"]
+      },
+      "checks-soft": {
+        "role": "validation stage surface",
+        "displayName": "Checks Soft",
+        "canonical": "#fff4df",
+        "tonalRamp": ["#0d0b08", "#262118", "#423929", "#5d5442", "#7a705e", "#988e7b", "#c6bdab", "#f0eeea"]
+      },
+      "completion-soft": {
+        "role": "completion stage surface",
+        "displayName": "Completion Soft",
+        "canonical": "#e8f5ef",
+        "tonalRamp": ["#0a0c0b", "#1d2321", "#333d39", "#4d5853", "#69756f", "#87928d", "#b6c1bc", "#edefee"]
+      }
+    },
+    "typographyMeta": {
+      "display": {
+        "displayName": "Display",
+        "purpose": "Sign-in story headline and rare high-level statements."
+      },
+      "title": {
+        "displayName": "Title",
+        "purpose": "Form and section titles."
+      },
+      "body": {
+        "displayName": "Body",
+        "purpose": "Instructions, descriptions, and general interface copy."
+      },
+      "label": {
+        "displayName": "Label",
+        "purpose": "Compact controls, stage labels, and short supporting actions."
+      }
+    },
+    "shadows": [
+      {
+        "name": "ambient-card",
+        "value": "0 4px 14px rgba(16, 37, 74, 0.035)",
+        "purpose": "Ordinary cards and work panels."
+      },
+      {
+        "name": "auth-lift",
+        "value": "0 16px 42px rgba(16, 37, 74, 0.1)",
+        "purpose": "Sign-in form against the page canvas."
+      },
+      {
+        "name": "modal-depth",
+        "value": "0 24px 70px rgba(10, 25, 53, 0.22)",
+        "purpose": "Modal separation from a dimmed workspace."
+      }
+    ],
+    "motion": [
+      {
+        "name": "standard",
+        "value": "140ms ease",
+        "purpose": "Button and navigation state changes."
+      },
+      {
+        "name": "reduced-motion",
+        "value": "0.01ms",
+        "purpose": "Respect the user's reduced-motion preference."
+      }
+    ],
+    "breakpoints": [
+      { "name": "compact-shell", "value": "1024px" },
+      { "name": "auth-stack", "value": "800px" },
+      { "name": "mobile-content", "value": "640px" },
+      { "name": "route-list", "value": "540px" },
+      { "name": "small-mobile", "value": "420px" }
+    ]
+  },
+  "components": [
+    {
+      "name": "Primary Button",
+      "kind": "button",
+      "refersTo": "button-primary",
+      "description": "The highest-priority action within a task.",
+      "html": "<button class=\"ds-button-primary\">Continue</button>",
+      "css": ".ds-button-primary { min-height: 2.5rem; padding: 0 1rem; border: 1px solid #356bd1; border-radius: 0.65rem; background: #356bd1; color: #fff; font: 650 0.9375rem/1.2 Inter, 'Segoe UI', system-ui, sans-serif; cursor: pointer; transition: background-color 140ms ease, box-shadow 140ms ease, transform 140ms ease; } .ds-button-primary:hover { background: #2857b0; } .ds-button-primary:focus-visible { outline: 3px solid rgba(53, 107, 209, 0.55); outline-offset: 3px; } .ds-button-primary:active { background: #234b99; transform: translateY(1px); }"
+    },
+    {
+      "name": "Text Input",
+      "kind": "input",
+      "refersTo": "input-default",
+      "description": "A labeled field for account or migration configuration.",
+      "html": "<label class=\"ds-field\"><span>Email address</span><input class=\"ds-input\" type=\"email\" placeholder=\"name@example.com\"></label>",
+      "css": ".ds-field { display: grid; gap: 0.45rem; color: #17243b; font: 650 0.82rem/1.4 Inter, 'Segoe UI', system-ui, sans-serif; } .ds-input { box-sizing: border-box; width: 100%; min-height: 2.65rem; padding: 0 0.85rem; border: 1px solid #cbd6e5; border-radius: 0.6rem; background: #fff; color: #17243b; font: 400 0.9375rem/1.55 Inter, 'Segoe UI', system-ui, sans-serif; } .ds-input::placeholder { color: #5b6b83; opacity: 1; } .ds-input:hover { border-color: #9ab2de; } .ds-input:focus-visible { border-color: #356bd1; outline: 3px solid rgba(53, 107, 209, 0.2); outline-offset: 1px; } .ds-input:active { border-color: #2857b0; }"
+    },
+    {
+      "name": "Workspace Navigation Item",
+      "kind": "nav",
+      "refersTo": "nav-item-active",
+      "description": "A route in the authenticated workspace navigation.",
+      "html": "<a class=\"ds-nav-item ds-nav-item-active\" href=\"#workspace\">Connections</a>",
+      "css": ".ds-nav-item { display: flex; min-height: 2.9rem; align-items: center; padding: 0.65rem 0.85rem; border: 1px solid transparent; border-radius: 0.65rem; color: #d3dcef; font: 600 0.88rem/1.3 Inter, 'Segoe UI', system-ui, sans-serif; text-decoration: none; transition: background-color 140ms ease, border-color 140ms ease, color 140ms ease; } .ds-nav-item:hover { background: rgba(255,255,255,0.075); color: #fff; } .ds-nav-item:focus-visible { outline: 3px solid #80a6ec; outline-offset: 2px; } .ds-nav-item:active { background: #10254a; } .ds-nav-item-active { border-color: rgba(128,166,236,0.35); background: #1b3767; color: #fff; }"
+    },
+    {
+      "name": "Work Surface Card",
+      "kind": "card",
+      "refersTo": "card-default",
+      "description": "A white surface grouping one task or related data.",
+      "html": "<section class=\"ds-card\" tabindex=\"0\"><h2>Migration status</h2><p>Review the current stage and next action.</p></section>",
+      "css": ".ds-card { padding: 1.5rem; border: 1px solid #dce4ef; border-radius: 0.9rem; background: #fff; color: #17243b; box-shadow: 0 4px 14px rgba(16,37,74,0.035); font: 400 0.9375rem/1.55 Inter, 'Segoe UI', system-ui, sans-serif; transition: border-color 140ms ease, box-shadow 140ms ease; } .ds-card:hover { border-color: #c1cfe2; box-shadow: 0 6px 20px rgba(16,37,74,0.06); } .ds-card:focus-visible { outline: 3px solid rgba(53,107,209,0.55); outline-offset: 3px; } .ds-card:active { border-color: #356bd1; } .ds-card h2 { margin: 0 0 0.5rem; font-size: 1.2rem; letter-spacing: -0.025em; } .ds-card p { margin: 0; color: #5a6a83; }"
+    },
+    {
+      "name": "Migration Route",
+      "kind": "custom",
+      "refersTo": "route-node-mapping",
+      "description": "The signature four-stage path from connection through completion.",
+      "html": "<ol class=\"ds-route\"><li><span class=\"ds-route-node ds-route-source\"></span><strong>Connect</strong></li><li><span class=\"ds-route-node ds-route-mapping\"></span><strong>Map</strong></li><li><span class=\"ds-route-node ds-route-checks\"></span><strong>Validate</strong></li><li><span class=\"ds-route-node ds-route-completion\"></span><strong>Migrate</strong></li></ol>",
+      "css": ".ds-route { position: relative; display: grid; grid-template-columns: repeat(4,minmax(0,1fr)); gap: 0.6rem; padding: 0; margin: 0; list-style: none; } .ds-route::before { position: absolute; top: 0.5rem; right: 12%; left: 12%; height: 2px; background: #c1cfe2; content: ''; } .ds-route li { position: relative; display: grid; justify-items: center; gap: 0.65rem; color: #17243b; text-align: center; font: 650 0.82rem/1.3 Inter, 'Segoe UI', system-ui, sans-serif; } .ds-route-node { z-index: 1; width: 1rem; height: 1rem; border: 3px solid #fff; border-radius: 50%; box-shadow: 0 0 0 1px #91a6c5; } .ds-route-source { background: #cc5360; } .ds-route-mapping { background: #356bd1; } .ds-route-checks { background: #a96a16; } .ds-route-completion { background: #14785c; } @media (max-width: 540px) { .ds-route { grid-template-columns: repeat(2,minmax(0,1fr)); gap: 1.2rem 0.7rem; } .ds-route::before { display: none; } .ds-route li { grid-template-columns: auto minmax(0,1fr); justify-items: start; align-items: center; text-align: left; } }"
+    },
+    {
+      "name": "Stage Filter Chip",
+      "kind": "chip",
+      "refersTo": "route-node-checks",
+      "description": "A compact, selectable stage filter with a readable text label.",
+      "html": "<button class=\"ds-chip\" aria-pressed=\"true\"><span class=\"ds-chip-dot\"></span>Validation</button>",
+      "css": ".ds-chip { display: inline-flex; min-height: 2.25rem; align-items: center; gap: 0.5rem; padding: 0.4rem 0.75rem; border: 1px solid #c8d8f3; border-radius: 999px; background: #eaf1ff; color: #254f9c; font: 650 0.82rem/1.2 Inter, 'Segoe UI', system-ui, sans-serif; cursor: pointer; transition: background-color 140ms ease, border-color 140ms ease, color 140ms ease; } .ds-chip:hover { border-color: #356bd1; background: #dce8fc; } .ds-chip:focus-visible { outline: 3px solid rgba(53,107,209,0.55); outline-offset: 2px; } .ds-chip:active { background: #c7d9f6; } .ds-chip[aria-pressed='true'] { border-color: #a96a16; background: #fff4df; color: #69400d; } .ds-chip-dot { width: 0.5rem; height: 0.5rem; border-radius: 50%; background: #a96a16; }"
+    }
+  ],
+  "narrative": {
+    "northStar": "The Migration Atlas.",
+    "overview": "SureShift should make a complex migration feel navigable. A midnight workspace frame establishes where the specialist is; bright, calm work surfaces make each decision legible; a fine route line keeps source, mapping, checks, and completion connected. This replaces generic admin-template chrome with purposeful wayfinding while retaining familiar controls.\n\nThe interface serves client administrators and migration specialists across connection, spreadsheet, mapping, validation, execution, reporting, and guidance tasks. Keep the next action clear, show meaningful progress, and let the existing product workflow—not decorative novelty—supply the visual interest.",
+    "keyCharacteristics": [
+      "Midnight workspace chrome around ice-white working surfaces.",
+      "Four functional route inks: coral source, cobalt mapping, amber checks, green completion.",
+      "Crisp station nodes and fine connecting lines.",
+      "Humanist sans-serif typography with compact, scannable operational data.",
+      "Responsive layouts, visible keyboard focus, and reduced-motion support."
+    ],
+    "rules": [
+      {
+        "name": "The Route Ink Rule",
+        "body": "Color communicates stage or state, not decoration: coral for source, cobalt for mapping, amber for checks, and green for completion.",
+        "section": "colors"
+      },
+      {
+        "name": "The Work-Surface Rule",
+        "body": "Keep detailed work on white or ice surfaces; reserve navy for the workspace frame and focused brand moments.",
+        "section": "colors"
+      }
+    ],
+    "dos": [
+      "Do use the established route inks for source, mapping, checks, and completion.",
+      "Do keep body copy at the established 0.9375rem size and 1.55 line height where space permits.",
+      "Do preserve visible focus, semantic labels, responsive reflow, and reduced-motion behavior.",
+      "Do use tonal layering and thin borders before adding stronger shadows."
+    ],
+    "donts": [
+      "Don't reintroduce generic admin-template branding or competing color systems.",
+      "Don't use stage colors as decoration without a meaningful workflow relationship.",
+      "Don't communicate state by color alone or suppress keyboard focus.",
+      "Don't add remote font dependencies or motion that ignores reduced-motion preferences."
+    ]
+  }
+}
