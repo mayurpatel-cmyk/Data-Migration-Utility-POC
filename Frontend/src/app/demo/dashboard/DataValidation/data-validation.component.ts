@@ -1452,9 +1452,9 @@ export class DataValidationComponent implements OnInit, OnDestroy {
     }
 
     validJobs.forEach(job => {
-      job.sourceFileId = job.results.cleanFileId;
-      job.csvHeaders = job.csvHeaders || this.csvHeaders;
-    });
+  job.sourceFileId = job.results.cleanFileId;
+  (job as any).validCount = job.results.stats.valid;
+});
     this.dataTransfer.setValidatedData(
       validJobs,
       `Cleaned_${this.selectedFile?.name || 'Batch.csv'}`,

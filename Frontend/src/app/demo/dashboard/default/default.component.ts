@@ -45,6 +45,7 @@ interface JobQueueItem {
   targetExtIdField: string;
   operationMode: string;
   sourceFileId?: string;
+  validCount: number;
 }
 
 interface MigrationProgress {
@@ -218,7 +219,8 @@ export class DefaultComponent implements OnInit, OnDestroy {
           mappings: enhancedMappings,
           operationMode: job.operationMode || 'insert',
           targetExtIdField: job.dedupeKey || '',
-          sourceFileId: job.sourceFileId
+          sourceFileId: job.sourceFileId,
+          validCount: job.validCount
         });
       });
 
@@ -1515,7 +1517,8 @@ export class DefaultComponent implements OnInit, OnDestroy {
       csvHeaders: [...this.csvHeaders],
       mappings: enhancedMappings,
       operationMode: this.operationMode,
-      targetExtIdField: this.targetExtIdField
+      targetExtIdField: this.targetExtIdField,
+      validCount: this.getConfirmedCount(this.mappings),
     });
 
     this.toastr.success(`${this.selectedObject} mapping saved to queue!`, 'Added to Queue');
@@ -1678,7 +1681,8 @@ export class DefaultComponent implements OnInit, OnDestroy {
         csvHeaders: [...this.csvHeaders],
         mappings: enhancedMappings,
         targetExtIdField: this.targetExtIdField,
-        operationMode: this.operationMode
+        operationMode: this.operationMode,
+        validCount: this.getConfirmedCount(this.mappings)
       });
 
       this.confirmedMappings = [];
@@ -1760,10 +1764,14 @@ export class DefaultComponent implements OnInit, OnDestroy {
       });
     } else if (this.workbook) {
       this.migrationQueue.forEach((job) => {
-        const worksheet = this.workbook!.Sheets[job.sheetName];
-        const rawData: any[] = utils.sheet_to_json(worksheet);
-        totalRows += rawData.length;
-      });
+  if (job.validCount) {
+    totalRows += job.validCount;
+  } else if (this.stagedFileId) {
+    totalRows += this.stagedRowCounts[job.sheetName] || 0;
+  } else if (this.workbook) {
+    totalRows += utils.sheet_to_json(this.workbook.Sheets[job.sheetName]).length;
+  }
+});
     }
 
     const isDeleteOnly = this.isDeleteOnlyBatch;

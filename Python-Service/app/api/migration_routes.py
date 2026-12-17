@@ -971,6 +971,19 @@ async def websocket_migration(ws: WebSocket):
                             await send_log(f"[{target_object}] Loaded {len(source_records):,} records from the staged file.")
                         else:
                             source_records = store.get_csv_rows(job_index)
+                            expected_count = int(job.get("expectedRecordCount") or 0)
+                            if expected_count and len(source_records) < expected_count:
+                                final_status = "failed"
+                                await websocket.send_json({
+                                    "log": (
+                                        f"[{target_object}] FATAL: the browser sent only {len(source_records):,} of "
+                                        f"{expected_count:,} validated records. The job is missing the cleaned file "
+                                        f"reference (sourceFileId); refusing to migrate a partial set."
+                                    ),
+                                    "status": "Failed",
+                                })
+                                await websocket.close()
+                                return
                             source_mode = "CSV Upload"
                             await send_log(f"[{target_object}] Loaded {len(source_records):,} records from CSV payload.")
                     elif session_id:
